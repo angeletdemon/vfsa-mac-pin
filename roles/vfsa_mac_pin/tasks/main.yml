@@ -1,0 +1,9 @@
+---
+# roles/vfsa_mac_pin/tasks/main.yml: one hypervisor, read then pin then verify.
+# The playbook calls read.yml and apply.yml separately so every standby is done
+# before any primary; this entry point is for a single --limit host.
+- name: Read both ends
+  ansible.builtin.include_tasks: read.yml
+
+- name: Pin and verify
+  ansible.builtin.include_tasks: apply.yml

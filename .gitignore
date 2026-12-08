@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ansible/
+*.retry
+# your own inventory: addresses stay out of the repository
+inventory/hosts.yml

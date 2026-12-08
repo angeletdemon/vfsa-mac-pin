@@ -1,0 +1,107 @@
+---
+# roles/vfsa_mac_pin/tasks/apply.yml
+# Pin what read.yml found missing on THIS hypervisor, then prove the result
+# from both ends. Expects the facts read.yml sets. In check mode nothing is
+# changed and nothing is asserted: the play lists what a real run would do.
+
+- name: Refuse to act where the first member cannot be trusted
+  ansible.builtin.assert:
+    that: vfsa_report.aggregates | selectattr('state', 'in', ['INCONSISTENT', 'VMAC-MISMATCH']) | list | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }}: the hypervisor, the libvirt definition and FortiOS disagree about
+      {{ vfsa_report.aggregates | selectattr('state', 'in', ['INCONSISTENT', 'VMAC-MISMATCH'])
+         | map(attribute='agg') | join(', ') }}. Nothing was changed. Resolve by hand (RCA, Caveats).
+    quiet: true
+
+- name: Work out what this hypervisor needs
+  ansible.builtin.set_fact:
+    _vfsa_need_xml: "{{ vfsa_report.aggregates | selectattr('need_xml') | map(attribute='agg') | list }}"
+    _vfsa_need_rt: >-
+      {{ (vfsa_report.aggregates | selectattr('need_runtime') | map(attribute='agg') | list)
+         if vfsa_pin_runtime | bool else [] }}
+
+- name: What this run does
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} ({{ vfsa_node.role }} node {{ vfsa_node.serial }}):
+      definition pin for {{ _vfsa_need_xml | default(['nothing'], true) | join(', ') }};
+      runtime pin for {{ _vfsa_need_rt | default(['nothing'], true) | join(', ') }}{{
+      ' (each resets one VF for about a second, ' ~ vfsa_pin_settle ~ ' s apart)' if _vfsa_need_rt else '' }}{{
+      '. CHECK MODE: nothing is changed.' if ansible_check_mode else '.' }}
+
+- name: The cluster is healthy and in sync before any VF is reset
+  ansible.builtin.assert:
+    that:
+      - vfsa_ha.health == 'OK'
+      - vfsa_ha.in_sync
+    fail_msg: "HA health {{ vfsa_ha.health }}, sync {{ vfsa_ha.sync }}: not resetting a VF on a cluster in that state."
+    quiet: true
+  when: _vfsa_need_rt | length > 0 and not ansible_check_mode
+
+- name: Pin the libvirt definition (backup under /root; the running guest is not touched)
+  ansible.builtin.script:
+    cmd: "vfsa-vf-mac-pin.sh pin-xml --yes -d {{ vfsa_domain | quote }}"
+  environment: "{{ {'PAIRS': vfsa_pairs} if vfsa_pairs else {} }}"
+  register: _vfsa_xml
+  changed_when: "'defined. backup:' in _vfsa_xml.stdout"
+  when: _vfsa_need_xml | length > 0 and not ansible_check_mode
+
+- name: Show where the previous definition was kept
+  ansible.builtin.debug:
+    msg: "{{ _vfsa_xml.stdout_lines | select('search', 'will set|backup:') | list }}"
+  when: _vfsa_xml is changed
+
+- name: Pin the running VFs to the MACs FortiOS reports for this node
+  ansible.builtin.script:
+    cmd: >-
+      vfsa-vf-mac-pin.sh pin-runtime --yes -d {{ vfsa_domain | quote }}
+      {% for agg in _vfsa_need_rt %}--only {{ agg }} --agg-mac {{ agg }}={{ vfsa_agg_macs[agg] }} {% endfor %}
+  environment: "{{ {'SETTLE': vfsa_pin_settle | string} | combine({'PAIRS': vfsa_pairs} if vfsa_pairs else {}) }}"
+  register: _vfsa_rt
+  changed_when: "'done. On the FortiGate' in _vfsa_rt.stdout"
+  when: _vfsa_need_rt | length > 0 and not ansible_check_mode
+
+- name: Show the VF commands that ran
+  ansible.builtin.debug:
+    msg: "{{ _vfsa_rt.stdout_lines | select('search', 'will run|vf [0-9]+ = ') | list }}"
+  when: _vfsa_rt is changed
+
+- name: Wait for the reset members to rejoin their aggregates
+  ansible.builtin.pause:
+    seconds: "{{ vfsa_verify_settle }}"
+  when: _vfsa_rt is changed
+
+- name: Prove it from both ends
+  when: not ansible_check_mode
+  block:
+    - name: Read both ends again
+      ansible.builtin.include_tasks: read.yml
+
+    - name: Read each second member's NIC on the node that answers the cluster address
+      ansible.builtin.command:
+        argv: "{{ vfsa_fgt_ssh_argv }}"
+        stdin: "diagnose hardware deviceinfo nic {{ item }}"
+      delegate_to: localhost
+      loop: "{{ vfsa_report.aggregates | map(attribute='ports') | map('split', '/') | map('last') | list }}"
+      register: _vfsa_nics
+      changed_when: false
+      when: vfsa_node.serial == vfsa_local_serial
+
+    - name: Every aggregate is pinned, FortiOS agrees and the cluster is healthy
+      vars:
+        _nics: >-
+          {{ dict(_vfsa_nics.results | map(attribute='item')
+                  | zip(_vfsa_nics.results | map(attribute='stdout') | map('vfsa_nic')))
+             if vfsa_node.serial == vfsa_local_serial else none }}
+        _problems: "{{ vfsa_report | vfsa_problems(vfsa_node, vfsa_ha, _nics) }}"
+      ansible.builtin.assert:
+        that: _problems | length == 0
+        fail_msg: "{{ inventory_hostname }} ({{ vfsa_node.role }} {{ vfsa_node.serial }}): {{ _problems }}"
+        success_msg: >-
+          {{ inventory_hostname }} ({{ vfsa_node.role }} {{ vfsa_node.serial }}):
+          {{ vfsa_report.aggregates | length }} aggregates pinned in the definition and on the running VFs;
+          {{ 'FortiOS reads HWaddr = Permanent Hwaddr = aggregate MAC on every second member'
+          if vfsa_node.serial == vfsa_local_serial
+          else 'standby node, so the hypervisor view is the proof (FortiOS cannot be asked per NIC there, '
+               ~ 'and its HA MAC table does not follow a standby member)' }};
+          HA {{ vfsa_ha.health }}, in sync.

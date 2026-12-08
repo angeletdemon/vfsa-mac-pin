@@ -1,0 +1,64 @@
+---
+# roles/vfsa_mac_pin/tasks/read.yml
+# Read both ends, change nothing: FortiOS (HA health and each node's running
+# MACs) from the cluster address, and this hypervisor (definition and VF
+# primaries) with the script. Runs in check mode too.
+# Sets: vfsa_ha, vfsa_nodes, vfsa_node (this host's HA node), vfsa_agg_macs,
+#       vfsa_report (the script's JSON), vfsa_local_serial.
+
+- name: Read HA state and running MACs from the cluster (FortiOS, read-only)
+  ansible.builtin.command:
+    argv: "{{ vfsa_fgt_ssh_argv }}"
+    stdin: "{{ item }}"
+  delegate_to: localhost
+  loop:
+    - get system status
+    - get system ha status
+    - diagnose sys ha mac
+  register: _vfsa_fos
+  changed_when: false
+  check_mode: false
+
+- name: Parse the cluster's answers
+  ansible.builtin.set_fact:
+    vfsa_local_serial: "{{ _vfsa_fos.results[0].stdout | vfsa_serial }}"
+    vfsa_ha: "{{ _vfsa_fos.results[1].stdout | vfsa_ha_status }}"
+    vfsa_nodes: "{{ _vfsa_fos.results[2].stdout | vfsa_ha_mac_table }}"
+
+- name: Read this hypervisor's definition for the guest's management MACs
+  ansible.builtin.script:
+    cmd: "vfsa-vf-mac-pin.sh check --json -d {{ vfsa_domain | quote }}"
+  environment: "{{ {'PAIRS': vfsa_pairs} if vfsa_pairs else {} }}"
+  register: _vfsa_first
+  changed_when: false
+  failed_when: _vfsa_first.rc not in [0, 1]
+  check_mode: false
+
+- name: Match this hypervisor to its HA node and take its aggregates' running MACs from FortiOS
+  ansible.builtin.set_fact:
+    vfsa_node: "{{ vfsa_nodes | vfsa_node_for_host((_vfsa_first.stdout | from_json).mgmt_macs) }}"
+    vfsa_agg_macs: >-
+      {{ (_vfsa_first.stdout | from_json)
+         | vfsa_agg_macs(vfsa_nodes | vfsa_node_for_host((_vfsa_first.stdout | from_json).mgmt_macs)) }}
+
+- name: Check the pin, cross-checked against the FortiOS MACs
+  ansible.builtin.script:
+    cmd: >-
+      vfsa-vf-mac-pin.sh check --json -d {{ vfsa_domain | quote }}
+      {% for agg, mac in vfsa_agg_macs.items() %}--agg-mac {{ agg }}={{ mac }} {% endfor %}
+  environment: "{{ {'PAIRS': vfsa_pairs} if vfsa_pairs else {} }}"
+  register: _vfsa_check
+  changed_when: false
+  failed_when: _vfsa_check.rc not in [0, 1]
+  check_mode: false
+
+- name: Keep the report
+  ansible.builtin.set_fact:
+    vfsa_report: "{{ _vfsa_check.stdout | from_json }}"
+
+- name: Show the state
+  ansible.builtin.debug:
+    msg: >-
+      {{ ['HA node ' ~ vfsa_node.serial ~ ' (' ~ vfsa_node.role ~ '), HA health ' ~ vfsa_ha.health
+          ~ ', config ' ~ ('in sync' if vfsa_ha.in_sync else 'NOT in sync: ' ~ vfsa_ha.sync)]
+         + vfsa_report.aggregates | map('vfsa_row') | list }}

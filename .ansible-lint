@@ -1,0 +1,13 @@
+# var-naming[no-role-prefix]: the role's variables are named vfsa_*, and its
+# internal ones _vfsa_*, not vfsa_mac_pin_*. Deliberate: they are shared with
+# the playbook and the inventory.
+#
+# no-handler: a pin is followed by a wait, a read-back and an assertion, in
+# that order, in the same task list. As handlers the wait and the read-back
+# would run after the assertion they feed.
+skip_list:
+  - var-naming[no-role-prefix]
+  - no-handler
+exclude_paths:
+  - .venv/
+  - .github/

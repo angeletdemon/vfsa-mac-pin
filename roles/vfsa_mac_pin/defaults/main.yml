@@ -1,0 +1,19 @@
+---
+# roles/vfsa_mac_pin/defaults/main.yml (variables are described in the top-level README)
+vfsa_domain: vFTGTvM1
+# Aggregate layout override for the script (its PAIRS format); empty = IBM default.
+vfsa_pairs: ""
+# Runtime pin: resets each VF it changes (about one second per member).
+vfsa_pin_runtime: true
+vfsa_pin_settle: 10          # seconds between VF resets on one host
+vfsa_verify_settle: 20       # seconds between a runtime pin and the read-back
+
+# Read-only SSH to the cluster address (the FortiGate primary answers there).
+# vfsa_cluster_address comes from the inventory, per pair.
+vfsa_cluster_ssh_user: admin
+vfsa_cluster_ssh_key: "~/.ssh/id_ed25519"
+vfsa_cluster_ssh_extra_args: []
+vfsa_fgt_ssh_argv: >-
+  {{ ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'LogLevel=ERROR']
+     + vfsa_cluster_ssh_extra_args
+     + ['-i', vfsa_cluster_ssh_key | expanduser, vfsa_cluster_ssh_user ~ '@' ~ vfsa_cluster_address] }}

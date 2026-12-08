@@ -1,0 +1,36 @@
+---
+# inventory/example.yml
+#
+# Copy to inventory/hosts.yml (ignored by git) and replace the addresses.
+#
+# One group per vFSA pair, all under vfsa_hypervisors:
+#   hosts                  the two KVM hypervisors of the pair
+#   vfsa_cluster_address   the FortiGate cluster's management address (the HA
+#                          primary answers there)
+#
+# Which hypervisor carries which HA node is NOT written here. The play reads it
+# on every run, because it changes with every failover.
+all:
+  children:
+    vfsa_hypervisors:
+      vars:
+        ansible_user: root
+      children:
+        vfsa_pair_site1:
+          vars:
+            vfsa_cluster_address: 192.0.2.10
+          hosts:
+            site1-kvm-a:
+              ansible_host: 192.0.2.11
+            site1-kvm-b:
+              ansible_host: 192.0.2.12
+        vfsa_pair_site2:
+          vars:
+            vfsa_cluster_address: 198.51.100.10
+            # Per-pair overrides go here, for example a different key for FortiOS:
+            # vfsa_cluster_ssh_key: "~/.ssh/id_ed25519_site2"
+          hosts:
+            site2-kvm-a:
+              ansible_host: 198.51.100.11
+            site2-kvm-b:
+              ansible_host: 198.51.100.12

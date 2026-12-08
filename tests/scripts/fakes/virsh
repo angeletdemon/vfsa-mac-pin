@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Stand-in for virsh, driven by files under $FAKE (see test_vfsa_vf_mac_pin.py).
+
+`define` re-serialises what it is given the way libvirt would (its own layout,
+single quotes), so the script under test sees a definition that differs from
+its edit file in form but not in content, as on a real host.
+"""
+import os
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+FAKE = Path(os.environ["FAKE"])
+
+
+def canonical(root):
+    ET.indent(root, space="  ")
+    return ET.tostring(root, encoding="unicode").replace('"', "'").replace(" />", "/>") + "\n"
+
+
+def main(argv):
+    with open(FAKE / "virsh.log", "a") as log:
+        log.write(" ".join(argv) + "\n")
+    cmd = argv[0]
+    if cmd == "dominfo":
+        return 0 if argv[-1] == "vFTGTvM1" else 1
+    if cmd == "domstate":
+        print((FAKE / "state").read_text().strip())
+        return 0
+    if cmd == "dumpxml":
+        name = "inactive.xml" if "--inactive" in argv else "live.xml"
+        sys.stdout.write((FAKE / name).read_text())
+        return 0
+    if cmd == "define":
+        root = ET.parse(argv[-1]).getroot()
+        mangle = FAKE / "define-mangles-once"
+        if mangle.exists():           # libvirt "normalising" something we did not ask for
+            mangle.unlink()
+            first = next(root.iter("interface"))
+            first.remove(first.find("mtu"))
+        (FAKE / "inactive.xml").write_text(canonical(root))
+        print("Domain 'vFTGTvM1' defined")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

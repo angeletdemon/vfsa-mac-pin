@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Stand-in for ip(8): `link show dev PF` and `link set PF vf N mac MAC`, on files under $FAKE/ip."""
+import os
+import re
+import sys
+from pathlib import Path
+
+FAKE = Path(os.environ["FAKE"])
+a = sys.argv[1:]
+with open(FAKE / "ip.log", "a") as log:
+    log.write(" ".join(a) + "\n")
+if a[:3] == ["link", "show", "dev"]:
+    sys.stdout.write((FAKE / "ip" / a[3]).read_text())
+elif a[:2] == ["link", "set"] and a[3] == "vf" and a[5] == "mac":
+    if not (FAKE / "ip-set-ignored").exists():   # a PF that accepts the command but keeps the old MAC
+        f = FAKE / "ip" / a[2]
+        f.write_text(re.sub(r"(?m)^(\s+vf %s\s+link/ether )\S+" % a[4], r"\g<1>" + a[6], f.read_text()))
+else:
+    sys.exit("fake ip: unsupported: %r" % a)

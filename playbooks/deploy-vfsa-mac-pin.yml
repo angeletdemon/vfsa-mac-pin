@@ -1,0 +1,71 @@
+---
+# playbooks/deploy-vfsa-mac-pin.yml
+#
+# The vFSA aggregate MAC desync fix (RCA 2026-11-23,
+# https://docs.slashvar.io/network-security/fortigate/vfsa-aggregate-mac-desync-rca/):
+# on each KVM hypervisor of a vFSA pair, give every aggregate's second-member
+# SR-IOV VF the same host-assigned MAC as its first member,
+#   durably   in the libvirt definition (applies at every guest start), and
+#   at once   on the running VF (ip link set <pf> vf <n> mac), where needed,
+# so the aggregate MAC is the VF's primary filter and survives every VF reset.
+# Nothing is changed inside FortiOS.
+#
+# Safety, in the order the play enforces it:
+#   1. Read first. FortiOS (cluster address, read-only) gives HA health and the
+#      MAC each aggregate runs on, per node; the hypervisor gives the definition
+#      and the VF primaries. A node is matched to its hypervisor by the guest's
+#      management MAC, never by naming convention.
+#   2. A VF is pinned only to the MAC FortiOS reports for that node's aggregate,
+#      and only if that equals the first member's MAC. An aggregate on an FGCP
+#      virtual MAC (00:09:0f:09...) is never pinned at runtime.
+#   3. Standby nodes' hypervisors first, one host at a time; a failure stops
+#      the play before any primary is touched.
+#   4. Runtime pins need HA healthy and in sync, one VF at a time.
+#   5. Verified from both ends afterwards; the previous definition is kept in
+#      /root/<domain>.xml.before-<UTC timestamp> (revert: virsh define <file>).
+#
+# The definition pin takes effect at the next guest START. A reboot from
+# inside the guest, or virsh reboot, does not re-read the definition.
+#
+# Usage (inventory/hosts.yml is yours; copy inventory/example.yml to start):
+#   ansible-playbook playbooks/deploy-vfsa-mac-pin.yml --check                      # report only
+#   ansible-playbook playbooks/deploy-vfsa-mac-pin.yml --limit vfsa_pair_site1      # one pair
+#   ansible-playbook playbooks/deploy-vfsa-mac-pin.yml -e vfsa_pin_runtime=false    # definition only
+# On one host by hand: roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh --help
+# Walkthrough: README.md
+
+- name: Read every vFSA hypervisor and its cluster (changes nothing)
+  hosts: vfsa_hypervisors
+  gather_facts: false
+  tasks:
+    - name: Read both ends
+      ansible.builtin.include_role:
+        name: vfsa_mac_pin
+        tasks_from: read
+
+    - name: Sort the hypervisors by the HA role of the node they carry
+      ansible.builtin.group_by:
+        key: "vfsa_carries_{{ vfsa_node.role }}"
+      changed_when: false
+
+- name: Pin and verify the hypervisors that carry a standby node
+  hosts: vfsa_carries_secondary
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Pin and verify
+      ansible.builtin.include_role:
+        name: vfsa_mac_pin
+        tasks_from: apply
+
+- name: Pin and verify the hypervisors that carry a primary node
+  hosts: vfsa_carries_primary
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Pin and verify
+      ansible.builtin.include_role:
+        name: vfsa_mac_pin
+        tasks_from: apply
