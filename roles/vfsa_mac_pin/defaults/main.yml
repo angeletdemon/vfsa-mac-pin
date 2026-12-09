@@ -1,7 +1,7 @@
 ---
 # roles/vfsa_mac_pin/defaults/main.yml (variables are described in the top-level README)
 vfsa_domain: vFTGTvM1
-# Aggregate layout override for the script (its PAIRS format); empty = IBM default.
+# Aggregate layout override for the script (its PAIRS format); empty = the script's default.
 vfsa_pairs: ""
 # Runtime pin: resets each VF it changes (about one second per member).
 vfsa_pin_runtime: true

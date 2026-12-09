@@ -55,10 +55,11 @@ BROKEN_768 = ({"agg0": ("52:54:00:86:b7:0e", "52:54:00:82:87:5f", "52:54:00:86:b
               ["52:54:00:72:51:31", "52:54:00:1a:17:c4"])
 
 
-def _domain_xml(aggs, mgmt):
+def _domain_xml(aggs, mgmt, name="vFTGTvM1", layout=None):
+    layout = layout or LAYOUT
     """A definition shaped like the real one: two virtio bridges, eight hostdev VFs, and a secret."""
     dom = ET.Element("domain", type="kvm")
-    ET.SubElement(dom, "name").text = "vFTGTvM1"
+    ET.SubElement(dom, "name").text = name
     dev = ET.SubElement(dom, "devices")
     for i, mac in enumerate(mgmt):
         n = ET.SubElement(dev, "interface", type="bridge")
@@ -68,8 +69,8 @@ def _domain_xml(aggs, mgmt):
         ET.SubElement(n, "mtu", size="9100")
         ET.SubElement(n, "address", type="pci", domain="0x0000", bus="0x00", slot="0x%02x" % (3 + i), function="0x0")
     slot = 5
-    for agg in LAYOUT:
-        for (bdf, _, _), mac in zip(LAYOUT[agg], aggs[agg][:2]):
+    for agg in layout:
+        for (bdf, _, _), mac in zip(layout[agg], aggs[agg][:2]):
             n = ET.SubElement(dev, "interface", type="hostdev", managed="yes")
             ET.SubElement(n, "mac", address=mac)
             ET.SubElement(n, "driver", name="vfio")
@@ -91,14 +92,20 @@ def _domain_xml(aggs, mgmt):
 
 
 class Host:
-    def __init__(self, tmp, fixture, running=True, layout=LAYOUT):
+    def __init__(self, tmp, fixture, running=True, layout=LAYOUT, domain="vFTGTvM1", others=None, pf_bdf=None):
+        """others: {name: definition XML} of further libvirt domains on the same host."""
         aggs, mgmt = fixture
         self.fake = tmp / "fake"
         self.backups = tmp / "root"
         self.sysfs = tmp / "sys"
         (self.fake / "ip").mkdir(parents=True)
         self.backups.mkdir()
-        xml = _domain_xml(aggs, mgmt)
+        pf_bdf = pf_bdf or PF_BDF
+        xml = _domain_xml(aggs, mgmt, domain, layout)
+        (self.fake / "name").write_text(domain + "\n")
+        (self.fake / "domains").mkdir()
+        for name, other in (others or {}).items():
+            (self.fake / "domains" / (name + ".xml")).write_text(other)
         (self.fake / "inactive.xml").write_text(xml)
         (self.fake / "live.xml").write_text(xml)
         (self.fake / "state").write_text("running\n" if running else "shut off\n")
@@ -108,13 +115,16 @@ class Host:
             for (bdf, pf, idx), mac in zip(members, aggs[agg][2:]):
                 vfs.setdefault(pf, {})[idx] = (bdf, mac)
         for pf, table in vfs.items():
-            pfdir = devs / PF_BDF[pf]
+            pfdir = devs / pf_bdf[pf]
             (pfdir / "net" / pf).mkdir(parents=True)
+            (pfdir / "net" / pf / "device").symlink_to("../..")             # /sys/class/net/<port>/device
+            (self.sysfs / "class/net").mkdir(parents=True, exist_ok=True)
+            (self.sysfs / "class/net" / pf).symlink_to(pfdir / "net" / pf)
             lines = ["4: %s: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 9100 qdisc mq master bond0 state UP\n" % pf,
                      "    link/ether ba:8e:b9:f1:42:37 brd ff:ff:ff:ff:ff:ff permaddr 3c:ec:ef:1e:e8:de\n"]
             for idx, (bdf, mac) in sorted(table.items()):
                 (devs / bdf).mkdir()
-                (devs / bdf / "physfn").symlink_to("../" + PF_BDF[pf])
+                (devs / bdf / "physfn").symlink_to("../" + pf_bdf[pf])
                 (pfdir / ("virtfn%d" % idx)).symlink_to("../" + bdf)
                 lines.append("    vf %d     link/ether %s brd ff:ff:ff:ff:ff:ff, spoof checking off, link-state auto, trust on\n"
                              % (idx, mac))
@@ -290,6 +300,114 @@ def test_runtime_pin_stops_at_the_first_vf_that_does_not_take_the_mac(tmp_path):
     args = [x for a, v in BROKEN_768[0].items() for x in ("--agg-mac", "%s=%s" % (a, v[0]))]
     r = h.run("pin-runtime", "--yes", *args)
     assert r.returncode == 2 and "stopping" in r.stderr and len(h.sets()) == 1
+
+
+# The same card in another slot: same ports and VF indexes, PCI bus 3b where the RCA hosts have 18.
+LAYOUT_3B = {agg: tuple((bdf.replace(":18:", ":3b:"), pf, n) for bdf, pf, n in members) for agg, members in LAYOUT.items()}
+PF_BDF_3B = {pf: bdf.replace(":18:", ":3b:") for pf, bdf in PF_BDF.items()}
+OLD_DEFAULT = """agg0 0000:18:02.0 0000:18:0a.0 port3/port4
+agg1 0000:18:06.0 0000:18:0e.0 port5/port6
+agg2 0000:18:02.1 0000:18:0a.1 port7/port8
+agg3 0000:18:06.1 0000:18:0e.1 port9/port10"""
+
+
+def test_the_default_layout_follows_port_and_vf_index_onto_another_pci_bus(tmp_path):
+    """Found on a real host on 2026-12-09: VFs on eth0..eth3 as everywhere, but not at 0000:18:xx."""
+    h = Host(tmp_path, BROKEN_768, domain="vFTGTvM2", layout=LAYOUT_3B, pf_bdf=PF_BDF_3B)
+    rc, doc, aggs = h.check()
+    assert rc == 1 and doc["domain"] == "vFTGTvM2" and {a["state"] for a in aggs.values()} == {"NOT-PINNED"}
+    assert aggs["agg0"]["first_vf"] == "0000:3b:02.0" and aggs["agg0"]["second_vf"] == "0000:3b:0a.0"
+    assert aggs["agg0"]["second_pf"] == "eth2" and aggs["agg0"]["second_vf_index"] == 0
+    assert h.run("pin-xml", "--yes").returncode == 0
+    args = [x for a, v in BROKEN_768[0].items() for x in ("--agg-mac", "%s=%s" % (a, v[0]))]
+    assert h.run("pin-runtime", "--yes", *args).returncode == 0
+    assert h.sets() == ["link set eth2 vf 0 mac 52:54:00:86:b7:0e", "link set eth3 vf 0 mac 52:54:00:b2:47:51",
+                        "link set eth2 vf 1 mac 52:54:00:3a:86:3f", "link set eth3 vf 1 mac 52:54:00:a6:01:4c"]
+    assert h.check(*args)[0] == 0
+    # the layout written as PCI addresses still works where those addresses exist, and names the fault where not
+    r = h.run("check", pairs=OLD_DEFAULT)
+    assert r.returncode == 2 and r.stderr.count("ERROR") == 1
+    assert "layout: 0000:18:02.0 is not an SR-IOV VF on this host" in r.stderr
+    assert h.run("check", "-d", "vFTGTvM2", pairs=OLD_DEFAULT).stderr == r.stderr       # the same with the domain named
+    assert Host(tmp_path / "rca", PINNED_74).run("check", pairs=OLD_DEFAULT).returncode == 0
+
+
+def test_a_layout_this_host_cannot_carry_is_one_clear_error(tmp_path):
+    h = Host(tmp_path, BROKEN_768)
+    for pairs, want in (("agg0 eth0:0 eth2:7 port3/port4", "eth2 has no VF 7 on this host"),
+                        ("agg0 eth0:0 ens9f0:0 port3/port4", "no network interface ens9f0"),
+                        ("agg0 eth0:0 banana port3/port4", "neither PORT:INDEX"),
+                        ("agg0 eth0:0 eth2:0", "wants four fields")):
+        r = h.run("pin-xml", "--yes", pairs=pairs)
+        assert r.returncode == 2 and want in r.stderr and r.stderr.count("ERROR") == 1, r.stderr
+    assert h.defines() == [] and list(h.backups.iterdir()) == []
+
+
+def test_show_lists_the_guests_interfaces_and_changes_nothing(tmp_path):
+    h = Host(tmp_path, BROKEN_768, domain="vFTGTvM2", layout=LAYOUT_3B, pf_bdf=PF_BDF_3B,
+             others={"build-vm": PLAIN_GUEST.format("build-vm", "01")})
+    r = h.run("show", pairs="agg0 nonsense nonsense port3/port4")          # show does not need a valid layout
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    assert lines[0] == "domain: vFTGTvM2 (running)" and "domain: build-vm (shut off)" in lines
+    rows = [l.split() for l in lines]
+    assert ["0000:00:05.0", "hostdev", "0000:3b:02.0", "eth0:0", "52:54:00:86:b7:0e"] in rows
+    assert ["0000:00:06.0", "hostdev", "0000:3b:0a.0", "eth2:0", "52:54:00:82:87:5f"] in rows
+    assert ["0000:00:03.0", "bridge", "-", "-", "52:54:00:72:51:31"] in rows
+    only = h.run("show", "-d", "vFTGTvM2").stdout
+    assert "build-vm" not in only and "eth3:1" in only
+    assert "fixture-not-a-secret" not in r.stdout + r.stderr               # no --security-info, no console password
+    assert h.defines() == [] and h.sets() == []
+
+
+PLAIN_GUEST = "<domain type='kvm'><name>{0}</name><devices><interface type='bridge'><mac address='52:54:00:00:00:{1}'/></interface></devices></domain>\n"
+
+
+def test_the_domain_is_found_by_its_vfs_whatever_it_is_called(tmp_path):
+    """No -d: the guest that holds the layout's VFs is the one worked on, among guests that do not."""
+    h = Host(tmp_path, STANDBY_140, domain="fgt-site9-node-b",
+             others={"build-vm": PLAIN_GUEST.format("build-vm", "01"), "vFTGTvM1": PLAIN_GUEST.format("vFTGTvM1", "02")})
+    rc, doc, aggs = h.check()
+    assert rc == 1 and doc["domain"] == "fgt-site9-node-b" and doc["mgmt_macs"] == STANDBY_140[1]
+    assert {a["state"] for a in aggs.values()} == {"RUNTIME-ONLY"}
+    r = h.run("check")
+    assert r.stdout.splitlines()[0] == "domain: fgt-site9-node-b (found by its VFs)"
+    r = h.run("pin-xml", "--yes")
+    assert r.returncode == 0, r.stderr
+    backup, = h.backups.iterdir()
+    assert backup.name.startswith("fgt-site9-node-b.xml.before-")
+    assert h.check()[0] == 0
+
+
+def test_two_domains_holding_the_vfs_are_refused_until_one_is_named(tmp_path):
+    twin = _domain_xml(*STANDBY_140, name="fgt-old-copy")
+    h = Host(tmp_path, STANDBY_140, domain="fgt-live", others={"fgt-old-copy": twin})
+    for mode in (["check"], ["pin-xml", "--yes"], ["pin-runtime", "--yes"]):
+        r = h.run(*mode)
+        assert r.returncode == 2 and "more than one libvirt domain" in r.stderr
+        assert "fgt-live" in r.stderr and "fgt-old-copy" in r.stderr
+    assert h.defines() == [] and h.sets() == [] and list(h.backups.iterdir()) == []
+    r = h.run("check", "-d", "fgt-live")
+    assert r.returncode == 1 and r.stdout.splitlines()[0] == "domain: fgt-live (named with -d)"
+    assert h.run("pin-xml", "--yes", "-d", "fgt-live").returncode == 0 and len(h.defines()) == 1
+
+
+def test_no_domain_holding_the_vfs_is_an_error_that_changes_nothing(tmp_path):
+    h = Host(tmp_path, STANDBY_140, domain="fgt-live")
+    (h.fake / "inactive.xml").write_text(PLAIN_GUEST.format("fgt-live", "03"))    # the VFs exist, no guest uses them
+    r = h.run("pin-xml", "--yes")
+    assert r.returncode == 2 and "no libvirt domain on this host holds a VF of the layout" in r.stderr
+    (h.fake / "list-fails").touch()
+    r = h.run("check")
+    assert r.returncode == 2 and "cannot list the libvirt domains" in r.stderr
+    assert "no libvirt domain" not in r.stderr                       # one error, the true one
+    assert h.defines() == [] and list(h.backups.iterdir()) == []
+
+
+def test_a_named_domain_that_does_not_exist_is_an_error(tmp_path):
+    h = Host(tmp_path, PINNED_74)
+    r = h.run("check", "-d", "no-such-guest")
+    assert r.returncode == 2 and "domain no-such-guest not found" in r.stderr
 
 
 def test_without_yes_nothing_changes_unless_confirmed(tmp_path):
