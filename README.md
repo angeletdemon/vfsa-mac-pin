@@ -36,10 +36,16 @@ hypervisor:
 
 | Aggregate | FortiOS ports | First-member VF | Second-member VF |
 |---|---|---|---|
-| agg0 | port3 / port4 | `0000:18:02.0` | `0000:18:0a.0` |
-| agg1 | port5 / port6 | `0000:18:06.0` | `0000:18:0e.0` |
-| agg2 | port7 / port8 | `0000:18:02.1` | `0000:18:0a.1` |
-| agg3 | port9 / port10 | `0000:18:06.1` | `0000:18:0e.1` |
+| agg0 | port3 / port4 | `eth0` VF 0 | `eth2` VF 0 |
+| agg1 | port5 / port6 | `eth1` VF 0 | `eth3` VF 0 |
+| agg2 | port7 / port8 | `eth0` VF 1 | `eth2` VF 1 |
+| agg3 | port9 / port10 | `eth1` VF 1 | `eth3` VF 1 |
+
+This is the layout of the four hosts the automation has run on, and it is the
+script's default. A VF is named by physical port and VF index, not by PCI
+address: the PCI bus number depends on the slot the card sits in and differs
+between hosts with the same ports. A host that is cabled differently needs its
+own layout (`PAIRS` by hand, `vfsa_pairs` in the play, section 8).
 
 libvirt assigns every VF its own MAC. FortiOS runs the whole aggregate on the
 first member's MAC, so the second member's VF has to accept a MAC that is not
@@ -59,12 +65,12 @@ MAC as the first. There are two parts, and a pair needs both.
 
 | Path | What it is |
 |---|---|
-| `roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh` | The tool that runs on a hypervisor: `check`, `pin-xml`, `pin-runtime`. Bash, plus Python 3 for the XML edit. Usable on its own, without Ansible: see [the script by hand](#without-ansible-the-script-by-hand). |
+| `roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh` | The tool that runs on a hypervisor: `check`, `pin-xml`, `pin-runtime`, `show`. Bash, plus Python 3 for the XML edit. Usable on its own, without Ansible: see [the script by hand](#without-ansible-the-script-by-hand). |
 | `plugins/filter_plugins/vfsa.py` | Parsers for the FortiOS output, and the function that decides whether a pair is verified. |
 | `roles/vfsa_mac_pin/` | The Ansible role: `tasks/read.yml` (reads, changes nothing) and `tasks/apply.yml` (pins and verifies). |
 | `playbooks/deploy-vfsa-mac-pin.yml` | The playbook: read everything, pin standby hosts, pin primary hosts. |
 | `inventory/example.yml` | Inventory template. Your own copy, `inventory/hosts.yml`, is ignored by git. |
-| `tests/` | 24 tests. They run the real script against stand-ins for `virsh`, `ip` and `/sys`, seeded with states read from real hypervisors. |
+| `tests/` | 31 tests. They run the real script against stand-ins for `virsh`, `ip` and `/sys`, seeded with states read from real hypervisors. |
 
 ## 3. How a run works
 
@@ -113,7 +119,7 @@ The rules the code enforces, in the order it applies them:
 | Where | Requirement |
 |---|---|
 | Control node (where you run Ansible) | Linux with `ssh` and `make`, Python 3.11 to 3.13, and network reach to the hypervisors and the FortiGate cluster address |
-| Each hypervisor | root login by SSH key; `bash`, `python3`, `virsh` and `ip` (all present on the IBM vFSA hosts) |
+| Each hypervisor | root login by SSH key; `bash`, `python3`, `virsh` and `ip` (all present on the four hosts it has run on) |
 | Each FortiGate cluster | an administrator account with an SSH public key, reachable on the cluster's management address; the control node's source address in that account's trusted hosts, if trusted hosts are set |
 
 The play was run from Fedora with ansible-core 2.18 on Python 3.13. The Python
@@ -126,7 +132,7 @@ git clone git@github.com:angeletdemon/vfsa-mac-pin.git
 cd vfsa-mac-pin
 make venv PYTHON=python3.13      # creates .venv and installs ansible-core, pytest, the linters
 source .venv/bin/activate
-make test                        # 24 tests, no device is contacted
+make test                        # 31 tests, no device is contacted
 ```
 
 ### 4.3 Write your inventory
@@ -232,6 +238,33 @@ still verifies.
 needs nothing else from this repository, so it can be handed over on its own.
 On the hypervisor it needs root, `bash`, `python3`, `virsh` and `ip`.
 
+The script finds the FortiGate-VM's libvirt domain itself, whatever it is
+called: it is the one domain on the hypervisor whose definition holds a VF of
+the layout in section 1. Every run starts by printing the name it is working
+on. If more than one domain qualifies, for example because an old copy of the
+guest is still defined, the script stops without changing anything and lists
+them. Name the right one with `-d <domain>` on every command.
+
+Before anything else, look at what the guest uses. This reads only:
+
+```bash
+./vfsa-vf-mac-pin.sh show
+```
+
+```text
+domain: vFTGTvM1 (running)
+GUEST PCI     TYPE     HOST VF       PORT:INDEX  MAC (definition)
+0000:00:03.0  bridge   -             -           52:54:00:bb:01:01
+0000:00:05.0  hostdev  0000:18:02.0  eth0:0      52:54:00:bb:00:01
+0000:00:06.0  hostdev  0000:18:0a.0  eth2:0      52:54:00:bb:00:99
+```
+
+`PORT:INDEX` is the physical port and VF index of each VF. If the pairs differ
+from section 1, write the layout for this host and export it before every
+command (format in section 8). `GUEST PCI` is the address the guest sees; on
+FortiOS, `diagnose hardware deviceinfo nic portN` prints it as `Bus:`, which
+tells you which row is which port.
+
 The script works on the hypervisor it runs on and never contacts FortiOS. That
 leaves you four things the play otherwise does:
 
@@ -288,7 +321,7 @@ FortiOS prints a MAC with dots and the script takes it with colons:
 ```
 
 These are the MACs of the guest's management ports in the libvirt definition.
-The block from step 2 that lists one of them (as `port1` on the IBM layout) is
+The block from step 2 that lists one of them (as `port1` on the hosts it has run on) is
 the node this hypervisor carries, and its heading says whether that node is
 the primary or the standby. Do not go by host names. A failover changes the
 answer, so read it again if one has happened since.
@@ -310,6 +343,7 @@ aggregate MACs of that node's block.
 The table has one row per aggregate. The states are the ones in section 6.
 
 ```text
+domain: vFTGTvM1 (found by its VFs)
 AGG   PORTS        2ND VF      1ST (def)         2ND (def)         1ST (runtime)     2ND (runtime)     STATE
 agg0  port3/port4  eth2 vf 0   52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 PINNED
 agg1  port5/port6  eth3 vf 0   52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:99 DEF-ONLY
@@ -452,7 +486,7 @@ Set them in `inventory/hosts.yml` (per pair or per host) or with `-e`.
 | Variable | Default | Meaning |
 |---|---|---|
 | `vfsa_cluster_address` | none, required per pair | FortiGate cluster management address |
-| `vfsa_domain` | `vFTGTvM1` | libvirt domain name of the FortiGate-VM |
+| `vfsa_domain` | `vFTGTvM1` | libvirt domain name of the FortiGate-VM. The play always passes this name to the script, so set it per pair or per host where the name differs. Run by hand, the script finds the domain itself. |
 | `vfsa_pin_runtime` | `true` | `false` pins the definition only |
 | `vfsa_pin_settle` | `10` | seconds between VF resets on one host |
 | `vfsa_verify_settle` | `20` | seconds between a runtime pin and the read-back |
@@ -462,12 +496,15 @@ Set them in `inventory/hosts.yml` (per pair or per host) or with `-e`.
 | `vfsa_pairs` | empty | aggregate layout, if it differs from section 1 |
 
 `vfsa_pairs` takes one line per aggregate: name, first-member VF, second-member
-VF, FortiOS ports.
+VF, FortiOS ports. A VF is written `PORT:INDEX` (`eth0:0` is VF 0 of `eth0`) or
+as its PCI address (`0000:18:02.0`). By hand the same lines go in the `PAIRS`
+environment variable. `vfsa-vf-mac-pin.sh show` on the hypervisor prints the
+`PORT:INDEX` and PCI address of every VF the guest uses.
 
 ```yaml
 vfsa_pairs: |
-  agg0 0000:18:02.0 0000:18:0a.0 port3/port4
-  agg1 0000:18:06.0 0000:18:0e.0 port5/port6
+  agg0 eth0:0 eth2:0 port3/port4
+  agg1 eth1:0 eth3:0 port5/port6
 ```
 
 ## 9. What has been proven on real devices
@@ -485,6 +522,7 @@ Run on two lab pairs on 2026-12-08: one on FortiOS 7.6.9 (guest driver iavf
 | Idempotence | yes | repeated runs report `changed=0` |
 | Aggregate on an FGCP virtual MAC | partly | reported and definition-pinned once; a guest start into that state is covered by the stand-in tests only |
 | `VMAC-LEGACY`, restore after a bad `virsh define` | no | stand-in tests only |
+| Finding the domain by its VFs, the layout by port and VF index, `show` | no | stand-in tests only; added 2026-12-09 after a host with another PCI bus number rejected the PCI-address layout |
 
 Two things learned from those runs that shape how the play verifies:
 
@@ -508,6 +546,11 @@ Two things learned from those runs that shape how the play verifies:
 | `no 'serial#=... Primary\|Secondary' block in the output` | the address is not an HA cluster, or the account cannot run `diagnose sys ha mac` | run the command by hand on that address |
 | `the hypervisor, the libvirt definition and FortiOS disagree about aggN. Nothing was changed.` | `INCONSISTENT` or `VMAC-MISMATCH` | compare `ip link show <pf>` on the host with `diagnose hardware deviceinfo nic <port>` on the node; see the RCA's caveats |
 | `HA health ..., sync ...: not resetting a VF on a cluster in that state.` | the cluster is not healthy or not in sync | fix HA first; or pin the definition only with `-e vfsa_pin_runtime=false` |
+| `domain <name> not found` | the name given with `-d`, or `vfsa_domain`, is not a domain on that hypervisor | `virsh list --all` on the hypervisor |
+| `no libvirt domain on this host holds a VF of the layout` | the script was not run as root, or the guest's VFs are at other PCI addresses than section 1 | run as root; compare the `hostdev` addresses in `virsh dumpxml <domain>` with the layout and set `PAIRS` (`vfsa_pairs` in the play) |
+| `more than one libvirt domain holds VFs of the layout: ...` | two definitions on the hypervisor use the same VFs | name the one to work on with `-d` |
+| `layout: <port> has no VF <n> on this host`, `layout: <address> is not an SR-IOV VF on this host` | the layout names a VF this hypervisor does not have | `vfsa-vf-mac-pin.sh show` lists the VFs each guest uses; write the layout from it |
+| `aggN: <domain> does not use <port> vf <n> ... together` | the VFs exist, but this guest's definition does not hold both | as above |
 | `aggN: <pf> vf <n> reads <MAC> after set; stopping` | the host did not take the MAC | check `dmesg` on the hypervisor for the PF driver's message |
 | `the new definition differed from the old one in more than the pinned mac lines; restored <file>` | libvirt rewrote something else on `virsh define` | nothing was left changed; compare the backup with `virsh dumpxml --inactive` by hand |
 | The final assertion lists `FortiOS: portN HWaddr ... / Permanent ...` | the member is fragile or broken inside the guest | run the play again without `--check`; if it persists, restart the guest (section 7) |

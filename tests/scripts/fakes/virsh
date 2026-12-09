@@ -22,12 +22,27 @@ def main(argv):
     with open(FAKE / "virsh.log", "a") as log:
         log.write(" ".join(argv) + "\n")
     cmd = argv[0]
+    name_file = FAKE / "name"
+    main_name = name_file.read_text().strip() if name_file.exists() else "vFTGTvM1"
+    others = {p.stem: p for p in sorted((FAKE / "domains").glob("*.xml"))}    # further domains on the host
+    if cmd == "list":
+        if (FAKE / "list-fails").exists():
+            sys.stderr.write("error: failed to connect to the hypervisor\n")
+            return 1
+        print("\n".join([main_name, *others]) + "\n")                        # virsh ends the list with an empty line
+        return 0
     if cmd == "dominfo":
-        return 0 if argv[-1] == "vFTGTvM1" else 1
+        return 0 if argv[-1] == main_name or argv[-1] in others else 1
     if cmd == "domstate":
-        print((FAKE / "state").read_text().strip())
+        print((FAKE / "state").read_text().strip() if argv[-1] == main_name else "shut off")
         return 0
     if cmd == "dumpxml":
+        if argv[-1] in others:
+            sys.stdout.write(others[argv[-1]].read_text())
+            return 0
+        if argv[-1] != main_name:
+            sys.stderr.write("error: failed to get domain '%s'\n" % argv[-1])
+            return 1
         name = "inactive.xml" if "--inactive" in argv else "live.xml"
         sys.stdout.write((FAKE / name).read_text())
         return 0
@@ -39,7 +54,7 @@ def main(argv):
             first = next(root.iter("interface"))
             first.remove(first.find("mtu"))
         (FAKE / "inactive.xml").write_text(canonical(root))
-        print("Domain 'vFTGTvM1' defined")
+        print("Domain '%s' defined" % main_name)
         return 0
     return 1
 

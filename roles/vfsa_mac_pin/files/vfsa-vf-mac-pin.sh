@@ -11,6 +11,9 @@
 #                define, verify, restore on any unexpected difference). Does not
 #                touch the running guest; takes effect at the next guest START
 #                (a reboot from inside the guest does not re-read it).
+#   show         read-only: every interface of the guest, with the physical port
+#                and VF index of each VF. Use it to write a layout (PAIRS) for a
+#                host that is cabled differently.
 #   pin-runtime  live part: ip link set <pf> vf <n> mac <aggregate MAC>. Resets
 #                each VF (about 1 s blip on that member). Requires --agg-mac for
 #                every aggregate it pins, as FortiOS reports it for the node THIS
@@ -33,6 +36,10 @@
 #   INCONSISTENT         host, definition and FortiOS disagree about the first
 #                        member; nothing is changed for that aggregate
 #
+# The libvirt domain is found, not assumed: it is the one domain on this host
+# whose definition holds a VF of the layout below. -d names it instead, and is
+# required when more than one domain qualifies.
+#
 # Run as root on the hypervisor. Idempotent: what is already pinned is skipped.
 set -euo pipefail
 umask 077
@@ -43,23 +50,30 @@ SYSFS=${SYSFS:-/sys}
 BACKUP_DIR=${BACKUP_DIR:-/root}
 SETTLE=${SETTLE:-10}
 
-# agg  first-member-VF  second-member-VF  guest ports (IBM vFSA layout, per the RCA)
-DEFAULT_PAIRS="agg0 0000:18:02.0 0000:18:0a.0 port3/port4
-agg1 0000:18:06.0 0000:18:0e.0 port5/port6
-agg2 0000:18:02.1 0000:18:0a.1 port7/port8
-agg3 0000:18:06.1 0000:18:0e.1 port9/port10"
+# The layout: aggregate, first member, second member, guest ports.
+# A member is a VF, written PORT:INDEX (eth0:0 is VF 0 of eth0) or as its PCI
+# address. The default uses PORT:INDEX because that is what the hosts have in
+# common: the PCI bus number depends on the slot the card sits in.
+# (On the hosts in the RCA, eth0:0 is 0000:18:02.0 and eth2:0 is 0000:18:0a.0.)
+DEFAULT_PAIRS="agg0 eth0:0 eth2:0 port3/port4
+agg1 eth1:0 eth3:0 port5/port6
+agg2 eth0:1 eth2:1 port7/port8
+agg3 eth1:1 eth3:1 port9/port10"
 PAIRS=${PAIRS:-$DEFAULT_PAIRS}
 
 usage() {
   cat <<EOF
-Usage: $0 [check|pin-xml|pin-runtime] [-d DOMAIN] [--agg-mac aggN=MAC ...] [--only aggN ...] [--json] [--yes]
-  -d DOMAIN          libvirt domain (default vFTGTvM1)
+Usage: $0 [check|pin-xml|pin-runtime|show] [-d DOMAIN] [--agg-mac aggN=MAC ...] [--only aggN ...] [--json] [--yes]
+  -d DOMAIN          libvirt domain (default: the one domain on this host whose
+                     definition holds a VF of the layout)
   --agg-mac aggN=MAC aggregate MAC as FortiOS reports it on this host's node
                      (required for pin-runtime; cross-checked in the other modes)
   --only aggN        limit pin-runtime to these aggregates (repeatable)
   --json             check only: print the report as JSON
   --yes              do not prompt before changing anything
 Env overrides: PAIRS, BACKUP_DIR, SETTLE (seconds between VF resets, default 10)
+PAIRS is the layout, one aggregate per line: NAME FIRST-MEMBER SECOND-MEMBER PORTS,
+a member being PORT:INDEX (eth0:0) or a PCI address. '$0 show' lists the guest's VFs.
 EOF
 }
 
@@ -68,11 +82,11 @@ lc() { tr '[:upper:]' '[:lower:]'; }
 # FGCP virtual MAC: belongs to whichever node is primary, never a per-VF address.
 is_vmac() { [[ $1 == 00:09:0f:09:* ]]; }
 
-MODE=check DOMAIN=vFTGTvM1 YES=0 JSON=0
+MODE=check DOMAIN="" YES=0 JSON=0
 declare -A AGG_MAC=() ONLY=()
 while (($#)); do
   case $1 in
-    check|pin-xml|pin-runtime) MODE=$1 ;;
+    check|pin-xml|pin-runtime|show) MODE=$1 ;;
     -d) DOMAIN=${2:?}; shift ;;
     --agg-mac) [[ ${2:-} == agg*=* ]] || die "--agg-mac wants aggN=MAC"
                AGG_MAC[${2%%=*}]=$(lc <<<"${2#*=}"); shift ;;
@@ -129,6 +143,50 @@ for i in ET.parse(sys.stdin).getroot().iter("interface"):
 
 lookup() { awk -v k="$1" '$1 == k { print $2; exit }' <<<"$2"; }
 
+# Print the PCI address of a layout member: a PCI address as it is, PORT:INDEX through sysfs.
+vf_bdf() {
+  local m=$1 pf n link
+  if [[ $m =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$ ]]; then
+    [[ -e $SYSFS/bus/pci/devices/$m/physfn ]] || die "layout: $m is not an SR-IOV VF on this host. '$0 show' lists the VFs each guest uses"
+    echo "$m"; return
+  fi
+  [[ $m =~ ^([^:]+):([0-9]+)$ ]] || die "layout: '$m' is neither PORT:INDEX (eth0:0) nor a PCI address (0000:18:02.0)"
+  pf=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
+  [[ -e $SYSFS/class/net/$pf ]] || die "layout: this host has no network interface $pf"
+  link=$SYSFS/class/net/$pf/device/virtfn$n
+  [[ -e $link ]] || die "layout: $pf has no VF $n on this host"
+  basename "$(readlink -f "$link")"
+}
+
+# Print "guest-address type host-VF-address mac" per interface of a domain XML on stdin.
+xml_ifaces() {
+  python3 -I -c '
+import sys, xml.etree.ElementTree as ET
+def bdf(a): return "%04x:%02x:%02x.%x" % tuple(int(a.get(k), 16) for k in ("domain", "bus", "slot", "function"))
+for i in ET.parse(sys.stdin).getroot().iter("interface"):
+    mac, src, guest = i.find("mac"), i.find("source/address"), i.find("address")
+    vf = bdf(src) if i.get("type") == "hostdev" and src is not None else "-"
+    print(bdf(guest) if guest is not None and guest.get("type") == "pci" else "-", i.get("type"), vf,
+          mac.get("address").lower() if mac is not None else "-")'
+}
+
+# From domain names on stdin, print those whose definition holds a VF of the layout.
+domains_with_layout_vfs() {
+  local name xml vfs bdf first second layout=" "
+  while read -r _ first second _; do
+    [[ -z $first ]] || layout+="$first $second "
+  done <<<"$LAYOUT"
+  while read -r name; do
+    [[ -n $name ]] || continue
+    # </dev/null: virsh must not read the list of names this loop is reading.
+    xml=$("$VIRSH" dumpxml --inactive "$name" 2>/dev/null </dev/null) || continue
+    vfs=$(xml_macs <<<"$xml" 2>/dev/null) || continue
+    while read -r bdf _; do
+      if [[ -n $bdf && $layout == *" $bdf "* ]]; then echo "$name"; break; fi
+    done <<<"$vfs"
+  done
+}
+
 confirm() {
   ((YES)) && return 0
   local r; read -rp "$1 [y/N] " r; [[ $r == [yY] ]] || die "aborted, nothing changed"
@@ -137,7 +195,53 @@ confirm() {
 # --- gather state ----------------------------------------------------------------
 
 [[ $MODE == check ]] || [[ $(id -u) -eq 0 ]] || [[ -n ${VIRSH_TEST:-} ]] || die "run as root"
-"$VIRSH" dominfo "$DOMAIN" >/dev/null || die "domain $DOMAIN not found"
+
+if [[ $MODE == show ]]; then
+  if [[ -n $DOMAIN ]]; then
+    NAMES=$DOMAIN
+  else
+    NAMES=$("$VIRSH" list --all --name) || die "cannot list the libvirt domains on this host (run as root)"
+  fi
+  while read -r name; do
+    [[ -n $name ]] || continue
+    xml=$("$VIRSH" dumpxml --inactive "$name" </dev/null) || die "domain $name not found"
+    echo "domain: $name ($("$VIRSH" domstate "$name" </dev/null))"
+    printf '%-13s %-8s %-13s %-11s %s\n' "GUEST PCI" TYPE "HOST VF" PORT:INDEX "MAC (definition)"
+    while read -r guest type bdf mac; do
+      loc=-
+      if [[ $bdf != - ]]; then
+        loc=$(vf_locate "$bdf" 2>/dev/null) && loc=${loc/ /:} || loc="not a VF"
+      fi
+      printf '%-13s %-8s %-13s %-11s %s\n' "$guest" "$type" "$bdf" "$loc" "$mac"
+    done < <(xml_ifaces <<<"$xml")
+  done <<<"$NAMES"
+  exit 0
+fi
+
+# The layout as PCI addresses, one aggregate per line: name, first VF, second VF, ports.
+LAYOUT=""
+while read -r agg first second ports; do
+  [[ -n $agg ]] || continue
+  [[ -n $ports ]] || die "layout: '$agg $first $second' wants four fields: NAME FIRST-MEMBER SECOND-MEMBER PORTS"
+  b1=$(vf_bdf "$first") || exit 2
+  b2=$(vf_bdf "$second") || exit 2
+  LAYOUT+="$agg $b1 $b2 $ports"$'\n'
+done <<<"$PAIRS"
+[[ -n $LAYOUT ]] || die "layout: PAIRS is empty"
+
+DOMAIN_HOW="named with -d"
+if [[ -z $DOMAIN ]]; then
+  NAMES=$("$VIRSH" list --all --name) || die "cannot list the libvirt domains on this host (run as root)"
+  declare -a FOUND=()
+  mapfile -t FOUND < <(domains_with_layout_vfs <<<"$NAMES")
+  case ${#FOUND[@]} in
+    1) DOMAIN=${FOUND[0]}; DOMAIN_HOW="found by its VFs" ;;
+    0) die "no libvirt domain on this host holds a VF of the layout. Run as root; '$0 show' lists every guest's VFs" ;;
+    *) die "more than one libvirt domain holds VFs of the layout: ${FOUND[*]}. Name the one to work on with -d" ;;
+  esac
+fi
+"$VIRSH" dominfo "$DOMAIN" >/dev/null 2>&1 || die "domain $DOMAIN not found (list the domains with '$VIRSH list --all')"
+((JSON)) || echo "domain: $DOMAIN ($DOMAIN_HOW)"
 
 INACTIVE_XML=$("$VIRSH" dumpxml --inactive --security-info "$DOMAIN")
 INACTIVE=$(xml_macs <<<"$INACTIVE_XML")
@@ -153,12 +257,14 @@ bad=0
   AGG PORTS "2ND VF" "1ST (def)" "2ND (def)" "1ST (runtime)" "2ND (runtime)" STATE
 while read -r agg first second ports; do
   [[ -n $agg ]] || continue
-  read -r pf1 n1 <<<"$(vf_locate "$first")"
-  read -r pf2 n2 <<<"$(vf_locate "$second")"
+  loc1=$(vf_locate "$first") || exit 2
+  loc2=$(vf_locate "$second") || exit 2
+  read -r pf1 n1 <<<"$loc1"
+  read -r pf2 n2 <<<"$loc2"
   # Same MAC on two VFs of one physical port cannot work (one filter table); the RCA layout avoids it.
   [[ $pf1 != "$pf2" ]] || die "$agg: both members are on $pf1; refusing"
   d1=$(lookup "$first" "$INACTIVE"); d2=$(lookup "$second" "$INACTIVE")
-  [[ -n $d1 && -n $d2 ]] || die "$agg: $first or $second has no hostdev interface with a mac in $DOMAIN"
+  [[ -n $d1 && -n $d2 ]] || die "$agg: $DOMAIN does not use $pf1 vf $n1 ($first) and $pf2 vf $n2 ($second) together. '$0 show -d $DOMAIN' lists the VFs it does use"
   r1=- r2=- note="" need_xml=0 need_rt=0
   fos=${AGG_MAC[$agg]:-}
   [[ $d2 == "$d1" ]] || need_xml=1
@@ -208,7 +314,7 @@ while read -r agg first second ports; do
     "$( ((need_xml)) && echo true || echo false)" "$( ((need_rt)) && echo true || echo false)" "$note")")
   ((JSON)) || printf '%-5s %-12s %-11s %-17s %-17s %-17s %-17s %s\n' \
     "$agg" "$ports" "$pf2 vf $n2" "$d1" "$d2" "$r1" "$r2" "$state${note:+  ($note)}"
-done <<<"$PAIRS"
+done <<<"$LAYOUT"
 ((JSON)) || ((RUNNING)) || echo "note: $DOMAIN is not running; runtime columns skipped"
 
 # --- act -------------------------------------------------------------------------
