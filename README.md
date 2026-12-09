@@ -20,6 +20,7 @@ Background, proof and caveats are in the root cause analysis:
 3. [How a run works](#3-how-a-run-works)
 4. [Set it up](#4-set-it-up)
 5. [Use it](#5-use-it)
+   - [Without Ansible: the script by hand](#without-ansible-the-script-by-hand)
 6. [Read the output](#6-read-the-output)
 7. [After a run](#7-after-a-run)
 8. [Variables](#8-variables)
@@ -58,7 +59,7 @@ MAC as the first. There are two parts, and a pair needs both.
 
 | Path | What it is |
 |---|---|
-| `roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh` | The tool that runs on a hypervisor: `check`, `pin-xml`, `pin-runtime`. Bash, plus Python 3 for the XML edit. Usable by hand. |
+| `roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh` | The tool that runs on a hypervisor: `check`, `pin-xml`, `pin-runtime`. Bash, plus Python 3 for the XML edit. Usable on its own, without Ansible: see [the script by hand](#without-ansible-the-script-by-hand). |
 | `plugins/filter_plugins/vfsa.py` | Parsers for the FortiOS output, and the function that decides whether a pair is verified. |
 | `roles/vfsa_mac_pin/` | The Ansible role: `tasks/read.yml` (reads, changes nothing) and `tasks/apply.yml` (pins and verifies). |
 | `playbooks/deploy-vfsa-mac-pin.yml` | The playbook: read everything, pin standby hosts, pin primary hosts. |
@@ -225,28 +226,151 @@ the play cannot put the standby's host before the primary's.
 The play is idempotent. A second run on a pinned pair reports `changed=0` and
 still verifies.
 
-### By hand on one hypervisor
+### Without Ansible: the script by hand
 
-Copy `roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh` to the hypervisor and run
-it as root.
+`roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh` is one self-contained file. It
+needs nothing else from this repository, so it can be handed over on its own.
+On the hypervisor it needs root, `bash`, `python3`, `virsh` and `ip`.
+
+The script works on the hypervisor it runs on and never contacts FortiOS. That
+leaves you four things the play otherwise does:
+
+| The play does this | By hand |
+|---|---|
+| Reads HA health and sync before any VF is reset | step 1 |
+| Reads the MAC each aggregate runs on, per node | step 2 |
+| Matches each hypervisor to the HA node it carries | step 3 |
+| Pins the standby's hypervisor before the primary's, and verifies in between | steps 4 to 6 |
+
+Copy the script to both hypervisors:
 
 ```bash
-./vfsa-vf-mac-pin.sh                     # check: prints the table, exit 0 only if every aggregate is pinned
-./vfsa-vf-mac-pin.sh pin-xml             # definition pin; asks before changing, keeps the old definition in /root
-./vfsa-vf-mac-pin.sh pin-runtime --agg-mac agg0=<MAC> --agg-mac agg1=<MAC> --agg-mac agg2=<MAC> --agg-mac agg3=<MAC>
-./vfsa-vf-mac-pin.sh --help
+scp roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh root@<hypervisor>:/root/
 ```
 
-`pin-runtime` wants the MAC of each aggregate as FortiOS reports it. Run
-`diagnose sys ha mac` on the cluster's primary and read the block of the node
-this hypervisor carries: it is the block whose `port1` MAC appears in this
-guest's definition. The script refuses a MAC that is not the first member's.
+**Step 1. Confirm the cluster is healthy.** On the FortiGate cluster address:
+
+```text
+get system ha status
+```
+
+`HA Health Status` must read `OK`, and under `Configuration Status` both
+serial numbers must read `in-sync`. If either is not so, do not run
+`pin-runtime`. `pin-xml` is still safe, because it resets no VF.
+
+**Step 2. Read the MAC each aggregate runs on.** On the same address:
+
+```text
+diagnose sys ha mac
+```
+
+The output has one block per node. The MACs below are illustrative.
+
+```text
+serial#=FGVMXXXXXXXXXX01 Primary
+prio=0, phy_index= 0, itf_name= port1, mac=52.54.00.aa.01.01, vmac=--.--.--.--.--.--, linkfail=0
+prio=0, phy_index=11, itf_name=  agg0, mac=52.54.00.aa.00.01, vmac=--.--.--.--.--.--, linkfail=0
+prio=0, phy_index=12, itf_name=  agg1, mac=52.54.00.aa.00.02, vmac=--.--.--.--.--.--, linkfail=0
+serial#=FGVMXXXXXXXXXX02 Secondary
+prio=1, phy_index= 0, itf_name= port1, mac=52.54.00.bb.01.01, linkfail=0
+prio=1, phy_index=11, itf_name=  agg0, mac=52.54.00.bb.00.01, linkfail=0
+prio=1, phy_index=12, itf_name=  agg1, mac=52.54.00.bb.00.02, linkfail=0
+```
+
+Each node has its own aggregate MACs, so note the `aggN` rows of both blocks.
+FortiOS prints a MAC with dots and the script takes it with colons:
+`52.54.00.bb.00.01` is `52:54:00:bb:00:01`.
+
+**Step 3. Find which block belongs to which hypervisor.** On each hypervisor:
+
+```bash
+./vfsa-vf-mac-pin.sh check --json | grep -o '"mgmt_macs":\[[^]]*\]'
+```
+
+These are the MACs of the guest's management ports in the libvirt definition.
+The block from step 2 that lists one of them (as `port1` on the IBM layout) is
+the node this hypervisor carries, and its heading says whether that node is
+the primary or the standby. Do not go by host names. A failover changes the
+answer, so read it again if one has happened since.
+
+**Step 4. Pin the hypervisor that carries the standby node.** Use the
+aggregate MACs of that node's block.
+
+```bash
+# The table, cross-checked against FortiOS. Changes nothing.
+./vfsa-vf-mac-pin.sh check --agg-mac agg0=<MAC> --agg-mac agg1=<MAC> --agg-mac agg2=<MAC> --agg-mac agg3=<MAC>
+
+# Definition pin. Lists its edits and asks before it changes anything.
+./vfsa-vf-mac-pin.sh pin-xml
+
+# Runtime pin. Lists the commands and asks. Each one resets a VF for about a second, 10 seconds apart.
+./vfsa-vf-mac-pin.sh pin-runtime --agg-mac agg0=<MAC> --agg-mac agg1=<MAC> --agg-mac agg2=<MAC> --agg-mac agg3=<MAC>
+```
+
+The table has one row per aggregate. The states are the ones in section 6.
+
+```text
+AGG   PORTS        2ND VF      1ST (def)         2ND (def)         1ST (runtime)     2ND (runtime)     STATE
+agg0  port3/port4  eth2 vf 0   52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 PINNED
+agg1  port5/port6  eth3 vf 0   52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:99 DEF-ONLY
+agg2  port7/port8  eth2 vf 1   52:54:00:bb:00:03 52:54:00:cc:00:07 52:54:00:bb:00:03 52:54:00:bb:00:03 RUNTIME-ONLY
+agg3  port9/port10 eth3 vf 1   52:54:00:bb:00:04 52:54:00:cc:00:08 52:54:00:bb:00:04 52:54:00:cc:00:08 NOT-PINNED
+```
+
+Rules for `--agg-mac`:
+
+- **Take every value from step 2, never from the script's own table.** The
+  script compares what you pass with the first member's MAC on the hypervisor
+  and refuses to pin where they differ. A value copied from its table always
+  agrees with it, so the comparison then proves nothing.
+- **Pass an FGCP virtual MAC (`00.09.0f.09...`) as FortiOS reports it too.**
+  The script then reports that aggregate as one of the `VMAC` states and does
+  not reset its VFs. Do not substitute the first member's MAC for it.
+- **Stop on `INCONSISTENT` or `VMAC-MISMATCH`.** The hypervisor, the
+  definition and FortiOS disagree about that aggregate. The script changes
+  nothing for it; see section 10.
+
+Every mode prints the table first, so read the `STATE` column of each run.
+`pin-runtime` skips an aggregate it will not touch and can still end with
+`nothing to do` and exit code 0. The `check` in step 5 is what tells you the
+result.
+
+`--only aggN` limits `pin-runtime` to the aggregates you name. `--yes` skips
+the questions. Both pin modes are idempotent: what is already pinned is
+skipped.
+
+**Step 5. Verify before you touch the primary's hypervisor.**
+
+```bash
+./vfsa-vf-mac-pin.sh check --agg-mac agg0=<MAC> --agg-mac agg1=<MAC> --agg-mac agg2=<MAC> --agg-mac agg3=<MAC>; echo "exit $?"
+```
 
 | Exit code of `check` | Meaning |
 |---|---|
 | 0 | every aggregate is pinned |
 | 1 | at least one is not |
 | 2 | an error; nothing was changed |
+
+Then run `get system ha status` again. HA status alone is not proof (section
+9), but an unhealthy cluster is a reason to stop here.
+
+**Step 6. Repeat steps 4 and 5 on the hypervisor that carries the primary
+node,** with the aggregate MACs of the primary's block. Afterwards, check each
+second member from inside FortiOS on the cluster address:
+
+```text
+diagnose hardware deviceinfo nic port4
+diagnose hardware deviceinfo nic port6
+diagnose hardware deviceinfo nic port8
+diagnose hardware deviceinfo nic port10
+```
+
+`HWaddr` and `Permanent Hwaddr` must both equal the aggregate's MAC. This
+check reaches only the node that answers the cluster address. For the standby
+node, the table from step 5 on its hypervisor is the proof.
+
+Section 7 applies unchanged: the definition pin takes effect at the next guest
+start, and the previous definition is kept in `/root` on the hypervisor.
 
 ## 6. Read the output
 
