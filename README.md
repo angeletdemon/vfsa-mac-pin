@@ -41,11 +41,18 @@ hypervisor:
 | agg2 | port7 / port8 | `eth0` VF 1 | `eth2` VF 1 |
 | agg3 | port9 / port10 | `eth1` VF 1 | `eth3` VF 1 |
 
-This is the layout of the four hosts the automation has run on, and it is the
-script's default. A VF is named by physical port and VF index, not by PCI
-address: the PCI bus number depends on the slot the card sits in and differs
-between hosts with the same ports. A host that is cabled differently needs its
-own layout (`PAIRS` by hand, `vfsa_pairs` in the play, section 8).
+The aggregates and their ports are IBM's default configuration for a highly
+available vFSA
+([Understanding the vFSA default configuration](https://cloud.ibm.com/docs/vfsa?topic=vfsa-understanding-the-vfsa-default-configuration#vfsa-ha-interfaces)):
+agg0 and agg1 are the private and public control plane, agg2 and agg3 the
+private and public data plane. The VF of each port is what every hypervisor
+the automation has seen shows, and it is the script's default layout.
+
+A VF is named by physical port and VF index, not by PCI address: the PCI bus
+number depends on the slot the card sits in and differs between hosts with the
+same ports. A standalone vFSA has another layout (agg0 is port2 with port3,
+agg1 is port4 with port5, per the same page) and needs its own (`PAIRS` by
+hand, `vfsa_pairs` in the play, section 8).
 
 libvirt assigns every VF its own MAC. FortiOS runs the whole aggregate on the
 first member's MAC, so the second member's VF has to accept a MAC that is not
@@ -70,7 +77,7 @@ MAC as the first. There are two parts, and a pair needs both.
 | `roles/vfsa_mac_pin/` | The Ansible role: `tasks/read.yml` (reads, changes nothing) and `tasks/apply.yml` (pins and verifies). |
 | `playbooks/deploy-vfsa-mac-pin.yml` | The playbook: read everything, pin standby hosts, pin primary hosts. |
 | `inventory/example.yml` | Inventory template. Your own copy, `inventory/hosts.yml`, is ignored by git. |
-| `tests/` | 31 tests. They run the real script against stand-ins for `virsh`, `ip` and `/sys`, seeded with states read from real hypervisors. |
+| `tests/` | 34 tests. They run the real script against stand-ins for `virsh`, `ip` and `/sys`, seeded with states read from real hypervisors. |
 
 ## 3. How a run works
 
@@ -87,13 +94,16 @@ flowchart TD
     G --> V[Read both ends again and assert:<br/>every aggregate pinned, HA healthy and in sync]
 ```
 
-The rules the code enforces, in the order it applies them:
+This section describes the playbook. Run by hand, the script needs none of
+the FortiOS reads (section 5).
+
+The rules the play enforces, in the order it applies them:
 
 1. **Read first.** The play never assumes which hypervisor carries which HA
    node. `diagnose sys ha mac` lists both nodes' MACs; the guest's `port1` MAC
    is in the libvirt definition; the two are matched. This is repeated on
    every run, because a failover changes the answer.
-2. **Pin only to the MAC FortiOS reports.** A running VF is set only to the
+2. **Cross-check the MAC with FortiOS.** In the play a running VF is set only to the
    MAC FortiOS reports for that node's aggregate, and only if that equals the
    first member's MAC on the hypervisor. If the three sources disagree the
    aggregate is reported as `INCONSISTENT` and nothing is changed.
@@ -132,7 +142,7 @@ git clone git@github.com:angeletdemon/vfsa-mac-pin.git
 cd vfsa-mac-pin
 make venv PYTHON=python3.13      # creates .venv and installs ansible-core, pytest, the linters
 source .venv/bin/activate
-make test                        # 31 tests, no device is contacted
+make test                        # 34 tests, no device is contacted
 ```
 
 ### 4.3 Write your inventory
@@ -238,14 +248,88 @@ still verifies.
 needs nothing else from this repository, so it can be handed over on its own.
 On the hypervisor it needs root, `bash`, `python3`, `virsh` and `ip`.
 
-The script finds the FortiGate-VM's libvirt domain itself, whatever it is
-called: it is the one domain on the hypervisor whose definition holds a VF of
-the layout in section 1. Every run starts by printing the name it is working
-on. If more than one domain qualifies, for example because an old copy of the
-guest is still defined, the script stops without changing anything and lists
-them. Name the right one with `-d <domain>` on every command.
+It needs no arguments and nothing from FortiOS. The layout is fixed (section
+1), so the script:
 
-Before anything else, look at what the guest uses. This reads only:
+- finds the FortiGate-VM's libvirt domain by the VFs it uses, whatever the
+  domain is called;
+- finds each VF by physical port and VF index, whatever PCI bus the card is on;
+- gives every second member its first member's MAC, in the definition
+  (`pin-xml`) and on the running VF (`pin-runtime`).
+
+A pair whose aggregate is not configured yet is pinned like the others, so the
+aggregate is protected from the moment it is created.
+
+#### Run it
+
+Copy the script to both hypervisors:
+
+```bash
+scp roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh root@<hypervisor>:/root/
+```
+
+Do the hypervisor of the **standby** node first, then the primary's. Before a
+runtime pin on either, confirm on the FortiGate that the cluster is healthy:
+`get system ha status` must show `HA Health Status: OK` and both serial
+numbers `in-sync`.
+
+```bash
+./vfsa-vf-mac-pin.sh                # check: the table. Changes nothing.
+./vfsa-vf-mac-pin.sh pin-xml        # definition pin
+./vfsa-vf-mac-pin.sh pin-runtime    # runtime pin
+./vfsa-vf-mac-pin.sh                # check again: every row PINNED, exit code 0
+```
+
+The table has one row per aggregate. The states are the ones in section 6.
+The MACs here are illustrative.
+
+```text
+domain: vFTGTvM1 (found by its VFs)
+AGG   PORTS        2ND VF      1ST (def)         2ND (def)         1ST (runtime)     2ND (runtime)     STATE
+agg0  port3/port4  eth2 vf 0   52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 PINNED
+agg1  port5/port6  eth3 vf 0   52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:99 DEF-ONLY
+agg2  port7/port8  eth2 vf 1   52:54:00:bb:00:03 52:54:00:cc:00:07 52:54:00:bb:00:03 52:54:00:bb:00:03 RUNTIME-ONLY
+agg3  port9/port10 eth3 vf 1   52:54:00:bb:00:04 52:54:00:cc:00:08 52:54:00:bb:00:04 52:54:00:cc:00:08 NOT-PINNED
+```
+
+| Exit code of `check` | Meaning |
+|---|---|
+| 0 | every aggregate is pinned |
+| 1 | at least one is not |
+| 2 | an error; nothing was changed |
+
+#### What each pin shows before it acts
+
+Both pins list exactly what they will change and then ask. Answering anything
+but `y` ends the run with `ERROR: aborted, nothing changed` and exit code 2,
+so a run answered with `n` is a dry run. `--yes` skips the question.
+
+```text
+$ ./vfsa-vf-mac-pin.sh pin-xml
+will set agg3 second member 0000:18:0e.1 mac -> 52:54:00:bb:00:04
+Define vFTGTvM1 with these changes (running guest is not touched)? [y/N]
+
+$ ./vfsa-vf-mac-pin.sh pin-runtime
+will run: ip link set eth3 vf 1 mac 52:54:00:bb:00:04   # agg3, resets that VF (~1 s)
+from the host alone, no --agg-mac cross-check: agg3
+Apply, one VF at a time, 10s apart? [y/N]
+```
+
+- `pin-xml` saves the current definition in `/root` first, changes only the
+  listed `<mac>` lines, and restores the saved definition if anything else
+  differs afterwards. It never touches the running guest. It takes effect at
+  the next guest start (section 7).
+- `pin-runtime` resets one VF at a time. Flows on that member drop for about a
+  second. `--only aggN` limits it to the aggregates you name.
+
+The script stops a pin on its own when the hypervisor shows something is off:
+an aggregate whose VFs carry an FGCP virtual MAC is not reset, and neither is
+one whose first member is not on the MAC in its definition (`INCONSISTENT`,
+section 10). `pin-runtime` skips such an aggregate and can still end with
+`nothing to do` and exit code 0, so the check afterwards is what tells you the
+result.
+
+#### See what the guest uses
 
 ```bash
 ./vfsa-vf-mac-pin.sh show
@@ -259,149 +343,58 @@ GUEST PCI     TYPE     HOST VF       PORT:INDEX  MAC (definition)
 0000:00:06.0  hostdev  0000:18:0a.0  eth2:0      52:54:00:bb:00:99
 ```
 
-`PORT:INDEX` is the physical port and VF index of each VF. If the pairs differ
-from section 1, write the layout for this host and export it before every
-command (format in section 8). `GUEST PCI` is the address the guest sees; on
-FortiOS, `diagnose hardware deviceinfo nic portN` prints it as `Bus:`, which
-tells you which row is which port.
+`show` only reads. It lists every interface of every guest: the address the
+guest sees, the VF behind it as PCI address and as `PORT:INDEX`, and the MAC
+in the definition. On FortiOS, `diagnose hardware deviceinfo nic portN` prints
+the `GUEST PCI` value as `Bus:`, which tells you which row is which port.
 
-The script works on the hypervisor it runs on and never contacts FortiOS. That
-leaves you four things the play otherwise does:
+#### When a host differs from the default
 
-| The play does this | By hand |
+| Difference | What to do |
 |---|---|
-| Reads HA health and sync before any VF is reset | step 1 |
-| Reads the MAC each aggregate runs on, per node | step 2 |
-| Matches each hypervisor to the HA node it carries | step 3 |
-| Pins the standby's hypervisor before the primary's, and verifies in between | steps 4 to 6 |
+| Two libvirt domains use the same VFs (an old copy of the guest is still defined) | The script stops and lists them. Name the right one with `-d <domain>` on every command. |
+| A standalone vFSA, or any other pairing | Write the layout from `show` and export it as `PAIRS` before every command (format in section 8). |
+| A port of the layout is in use on its own, not in its aggregate | Leave that pair out of `PAIRS`. The script cannot see this, and pinning would give two separate interfaces one MAC. |
 
-Copy the script to both hypervisors:
+#### Optional: cross-check with FortiOS
 
-```bash
-scp roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh root@<hypervisor>:/root/
-```
+The play compares every aggregate's MAC with FortiOS before it pins. By hand
+you can do the same with `--agg-mac`. It is not required. It catches the one
+case the hypervisor cannot see: an aggregate that runs on a MAC of its own (an
+FGCP virtual MAC under a legacy-format driver, or `set macaddr`) while the
+host still shows the assigned one.
 
-**Step 1. Confirm the cluster is healthy.** On the FortiGate cluster address:
-
-```text
-get system ha status
-```
-
-`HA Health Status` must read `OK`, and under `Configuration Status` both
-serial numbers must read `in-sync`. If either is not so, do not run
-`pin-runtime`. `pin-xml` is still safe, because it resets no VF.
-
-**Step 2. Read the MAC each aggregate runs on.** On the same address:
-
-```text
-diagnose sys ha mac
-```
-
-The output has one block per node. The MACs below are illustrative.
-
-```text
-serial#=FGVMXXXXXXXXXX01 Primary
-prio=0, phy_index= 0, itf_name= port1, mac=52.54.00.aa.01.01, vmac=--.--.--.--.--.--, linkfail=0
-prio=0, phy_index=11, itf_name=  agg0, mac=52.54.00.aa.00.01, vmac=--.--.--.--.--.--, linkfail=0
-prio=0, phy_index=12, itf_name=  agg1, mac=52.54.00.aa.00.02, vmac=--.--.--.--.--.--, linkfail=0
-serial#=FGVMXXXXXXXXXX02 Secondary
-prio=1, phy_index= 0, itf_name= port1, mac=52.54.00.bb.01.01, linkfail=0
-prio=1, phy_index=11, itf_name=  agg0, mac=52.54.00.bb.00.01, linkfail=0
-prio=1, phy_index=12, itf_name=  agg1, mac=52.54.00.bb.00.02, linkfail=0
-```
-
-Each node has its own aggregate MACs, so note the `aggN` rows of both blocks.
-FortiOS prints a MAC with dots and the script takes it with colons:
-`52.54.00.bb.00.01` is `52:54:00:bb:00:01`.
-
-**Step 3. Find which block belongs to which hypervisor.** On each hypervisor:
+1. On the cluster address, run `diagnose sys ha mac`. It prints one block per
+   node, headed `serial#=<serial number> Primary` or `Secondary`.
+2. Pick the block of the node this hypervisor carries: its `port1` MAC is one
+   of the `bridge` rows of `show`.
+3. Take the `aggN` rows of that block and change the dots to colons
+   (`52.54.00.bb.00.01` is `52:54:00:bb:00:01`). Go by the `aggN` rows, not
+   the member port rows: on some builds an unpinned second member is listed
+   there with its own MAC.
 
 ```bash
-./vfsa-vf-mac-pin.sh check --json | grep -o '"mgmt_macs":\[[^]]*\]'
-```
-
-These are the MACs of the guest's management ports in the libvirt definition.
-The block from step 2 that lists one of them (as `port1` on the hosts it has run on) is
-the node this hypervisor carries, and its heading says whether that node is
-the primary or the standby. Do not go by host names. A failover changes the
-answer, so read it again if one has happened since.
-
-**Step 4. Pin the hypervisor that carries the standby node.** Use the
-aggregate MACs of that node's block.
-
-```bash
-# The table, cross-checked against FortiOS. Changes nothing.
 ./vfsa-vf-mac-pin.sh check --agg-mac agg0=<MAC> --agg-mac agg1=<MAC> --agg-mac agg2=<MAC> --agg-mac agg3=<MAC>
-
-# Definition pin. Lists its edits and asks before it changes anything.
-./vfsa-vf-mac-pin.sh pin-xml
-
-# Runtime pin. Lists the commands and asks. Each one resets a VF for about a second, 10 seconds apart.
-./vfsa-vf-mac-pin.sh pin-runtime --agg-mac agg0=<MAC> --agg-mac agg1=<MAC> --agg-mac agg2=<MAC> --agg-mac agg3=<MAC>
 ```
 
-The table has one row per aggregate. The states are the ones in section 6.
+An aggregate whose FortiOS MAC disagrees with its first member reads
+`INCONSISTENT`, or `VMAC-LEGACY` for a virtual MAC, and no mode changes it.
+Pass the same arguments to `pin-runtime`. Take the values from FortiOS, never
+from the script's own table: a value copied from the table always agrees with
+it.
 
-```text
-domain: vFTGTvM1 (found by its VFs)
-AGG   PORTS        2ND VF      1ST (def)         2ND (def)         1ST (runtime)     2ND (runtime)     STATE
-agg0  port3/port4  eth2 vf 0   52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 52:54:00:bb:00:01 PINNED
-agg1  port5/port6  eth3 vf 0   52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:02 52:54:00:bb:00:99 DEF-ONLY
-agg2  port7/port8  eth2 vf 1   52:54:00:bb:00:03 52:54:00:cc:00:07 52:54:00:bb:00:03 52:54:00:bb:00:03 RUNTIME-ONLY
-agg3  port9/port10 eth3 vf 1   52:54:00:bb:00:04 52:54:00:cc:00:08 52:54:00:bb:00:04 52:54:00:cc:00:08 NOT-PINNED
-```
+#### Verify from inside FortiOS
 
-Rules for `--agg-mac`:
-
-- **Take every value from step 2, never from the script's own table.** The
-  script compares what you pass with the first member's MAC on the hypervisor
-  and refuses to pin where they differ. A value copied from its table always
-  agrees with it, so the comparison then proves nothing.
-- **Pass an FGCP virtual MAC (`00.09.0f.09...`) as FortiOS reports it too.**
-  The script then reports that aggregate as one of the `VMAC` states and does
-  not reset its VFs. Do not substitute the first member's MAC for it.
-- **Stop on `INCONSISTENT` or `VMAC-MISMATCH`.** The hypervisor, the
-  definition and FortiOS disagree about that aggregate. The script changes
-  nothing for it; see section 10.
-
-Every mode prints the table first, so read the `STATE` column of each run.
-`pin-runtime` skips an aggregate it will not touch and can still end with
-`nothing to do` and exit code 0. The `check` in step 5 is what tells you the
-result.
-
-`--only aggN` limits `pin-runtime` to the aggregates you name. `--yes` skips
-the questions. Both pin modes are idempotent: what is already pinned is
-skipped.
-
-**Step 5. Verify before you touch the primary's hypervisor.**
-
-```bash
-./vfsa-vf-mac-pin.sh check --agg-mac agg0=<MAC> --agg-mac agg1=<MAC> --agg-mac agg2=<MAC> --agg-mac agg3=<MAC>; echo "exit $?"
-```
-
-| Exit code of `check` | Meaning |
-|---|---|
-| 0 | every aggregate is pinned |
-| 1 | at least one is not |
-| 2 | an error; nothing was changed |
-
-Then run `get system ha status` again. HA status alone is not proof (section
-9), but an unhealthy cluster is a reason to stop here.
-
-**Step 6. Repeat steps 4 and 5 on the hypervisor that carries the primary
-node,** with the aggregate MACs of the primary's block. Afterwards, check each
-second member from inside FortiOS on the cluster address:
+After a runtime pin, on the cluster address:
 
 ```text
 diagnose hardware deviceinfo nic port4
-diagnose hardware deviceinfo nic port6
-diagnose hardware deviceinfo nic port8
-diagnose hardware deviceinfo nic port10
 ```
 
-`HWaddr` and `Permanent Hwaddr` must both equal the aggregate's MAC. This
-check reaches only the node that answers the cluster address. For the standby
-node, the table from step 5 on its hypervisor is the proof.
+and the same for port6, port8 and port10. `HWaddr` and `Permanent Hwaddr` must
+both equal the aggregate's MAC. Before the fix they differ on every second
+member. This reaches only the node that answers the cluster address; for the
+standby node the check table on its hypervisor is the proof (section 9).
 
 Section 7 applies unchanged: the definition pin takes effect at the next guest
 start, and the previous definition is kept in `/root` on the hypervisor.
@@ -522,6 +515,7 @@ Run on two lab pairs on 2026-12-08: one on FortiOS 7.6.9 (guest driver iavf
 | Idempotence | yes | repeated runs report `changed=0` |
 | Aggregate on an FGCP virtual MAC | partly | reported and definition-pinned once; a guest start into that state is covered by the stand-in tests only |
 | `VMAC-LEGACY`, restore after a bad `virsh define` | no | stand-in tests only |
+| Runtime pin without `--agg-mac` | no | stand-in tests only; every runtime pin on a device so far was given the FortiOS MAC |
 | Finding the domain by its VFs, the layout by port and VF index, `show` | no | stand-in tests only; added 2026-12-09 after a host with another PCI bus number rejected the PCI-address layout |
 
 Two things learned from those runs that shape how the play verifies:
@@ -547,7 +541,7 @@ Two things learned from those runs that shape how the play verifies:
 | `the hypervisor, the libvirt definition and FortiOS disagree about aggN. Nothing was changed.` | `INCONSISTENT` or `VMAC-MISMATCH` | compare `ip link show <pf>` on the host with `diagnose hardware deviceinfo nic <port>` on the node; see the RCA's caveats |
 | `HA health ..., sync ...: not resetting a VF on a cluster in that state.` | the cluster is not healthy or not in sync | fix HA first; or pin the definition only with `-e vfsa_pin_runtime=false` |
 | `domain <name> not found` | the name given with `-d`, or `vfsa_domain`, is not a domain on that hypervisor | `virsh list --all` on the hypervisor |
-| `no libvirt domain on this host holds a VF of the layout` | the script was not run as root, or the guest's VFs are at other PCI addresses than section 1 | run as root; compare the `hostdev` addresses in `virsh dumpxml <domain>` with the layout and set `PAIRS` (`vfsa_pairs` in the play) |
+| `no libvirt domain on this host holds a VF of the layout` | the script was not run as root, or the guest uses other VFs than the layout in section 1 | run as root; compare the `hostdev` addresses in `virsh dumpxml <domain>` with the layout and set `PAIRS` (`vfsa_pairs` in the play) |
 | `more than one libvirt domain holds VFs of the layout: ...` | two definitions on the hypervisor use the same VFs | name the one to work on with `-d` |
 | `layout: <port> has no VF <n> on this host`, `layout: <address> is not an SR-IOV VF on this host` | the layout names a VF this hypervisor does not have | `vfsa-vf-mac-pin.sh show` lists the VFs each guest uses; write the layout from it |
 | `aggN: <domain> does not use <port> vf <n> ... together` | the VFs exist, but this guest's definition does not hold both | as above |

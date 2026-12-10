@@ -213,17 +213,55 @@ def test_an_aggregate_on_a_virtual_mac_is_reported_not_fatal(tmp_path):
     assert h.sets() == []
 
 
-def test_runtime_pin_needs_the_fortios_mac_and_only_accepts_the_right_one(tmp_path):
+def test_a_fortios_mac_that_disagrees_keeps_that_aggregate_from_being_pinned(tmp_path):
     h = Host(tmp_path, BROKEN_768)
     rc, _, aggs = h.check()
     assert rc == 1 and {a["state"] for a in aggs.values()} == {"NOT-PINNED"}
-    r = h.run("pin-runtime", "--yes")
-    assert r.returncode == 2 and "needs --agg-mac" in r.stderr and h.sets() == []
     # the other node's MAC for agg0: the aggregate is inconsistent and is left alone
     rc, _, aggs = h.check("--agg-mac", "agg0=52:54:00:3a:43:f3")
     assert aggs["agg0"]["state"] == "INCONSISTENT" and not aggs["agg0"]["need_runtime"]
     r = h.run("pin-runtime", "--yes", "--only", "agg0", "--agg-mac", "agg0=52:54:00:3a:43:f3")
     assert h.sets() == [] and "nothing to do" in r.stdout
+
+
+def test_runtime_pin_needs_nothing_from_fortios(tmp_path):
+    """The layout is fixed, so the first member's MAC on the host is the aggregate's MAC."""
+    h = Host(tmp_path, BROKEN_768)
+    r = h.run("pin-runtime", "--yes", "--only", "agg1")
+    assert r.returncode == 0, r.stderr
+    assert "from the host alone, no --agg-mac cross-check: agg1" in r.stdout
+    assert h.sets() == ["link set eth3 vf 0 mac 52:54:00:b2:47:51"]
+    r = h.run("pin-runtime", "--yes")
+    assert r.returncode == 0 and "from the host alone, no --agg-mac cross-check: agg0 agg2 agg3" in r.stdout
+    assert h.sets()[1:] == ["link set eth2 vf 0 mac 52:54:00:86:b7:0e", "link set eth2 vf 1 mac 52:54:00:3a:86:3f",
+                            "link set eth3 vf 1 mac 52:54:00:a6:01:4c"]
+    assert "nothing to do" in h.run("pin-runtime", "--yes").stdout                  # idempotent
+    assert h.run("pin-xml", "--yes").returncode == 0 and h.check()[0] == 0          # two commands, no arguments
+
+
+def test_the_hosts_own_evidence_and_a_given_fortios_mac_still_stop_a_pin(tmp_path):
+    # agg0: the host itself shows a virtual MAC on both VFs; agg1: the operator gives a MAC that disagrees;
+    # agg2: its first member's VF is not on the definition's MAC. None of the three may be reset.
+    aggs = dict(BROKEN_768[0], agg0=("52:54:00:86:b7:0e", "52:54:00:82:87:5f", VMAC, VMAC),
+                agg2=("52:54:00:3a:86:3f", "52:54:00:16:fa:bf", "52:54:00:99:99:99", "52:54:00:16:fa:bf"))
+    h = Host(tmp_path, (aggs, BROKEN_768[1]))
+    r = h.run("pin-runtime", "--yes", "--agg-mac", "agg1=52:54:00:00:00:01")
+    assert r.returncode == 0, r.stderr
+    assert h.sets() == ["link set eth3 vf 1 mac 52:54:00:a6:01:4c"]                 # agg3 only
+    states = {a: v["state"] for a, v in h.check("--agg-mac", "agg1=52:54:00:00:00:01")[2].items()}
+    assert states["agg0"] == "VMAC-DEF-NOT-PINNED" and states["agg1"] == "INCONSISTENT" and states["agg2"] == "INCONSISTENT"
+    # a FortiOS MAC that matches is a cross-checked aggregate
+    h2 = Host(tmp_path / "b", BROKEN_768)
+    r = h2.run("pin-runtime", "--yes", "--only", "agg0", "--agg-mac", "agg0=52:54:00:86:b7:0e")
+    assert r.returncode == 0 and "from the host alone" not in r.stdout and len(h2.sets()) == 1
+
+
+def test_runtime_pin_asks_before_it_resets_a_vf(tmp_path):
+    h = Host(tmp_path, BROKEN_768)
+    r = subprocess.run(["bash", str(SCRIPT), "pin-runtime"], input="n\n", capture_output=True, text=True,
+                       env=dict(os.environ, FAKE=str(h.fake), VIRSH=str(FAKES / "virsh"), IP=str(FAKES / "ip"),
+                                SYSFS=str(h.sysfs), BACKUP_DIR=str(h.backups), VIRSH_TEST="1"))
+    assert r.returncode == 2 and "aborted" in r.stderr and "will run:" in r.stdout and h.sets() == []
 
 
 def test_runtime_pin_sets_each_second_member_to_its_first_members_mac(tmp_path):
