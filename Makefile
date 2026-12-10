@@ -16,3 +16,4 @@ lint:
 	$(VENV)/yamllint -c .yamllint.yml inventory/ playbooks/ roles/ tests/
 	$(VENV)/ansible-lint playbooks/ roles/
 	bash -n roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh
+	bash -n fix-vfsa-mac.sh

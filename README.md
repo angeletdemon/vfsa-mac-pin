@@ -13,6 +13,30 @@ read.
 Background, proof and caveats are in the root cause analysis:
 <https://docs.slashvar.io/network-security/fortigate/vfsa-aggregate-mac-desync-rca/>
 
+## The short way: one script, by hand
+
+`fix-vfsa-mac.sh` is the whole fix in one file. Copy it to a hypervisor and run
+it as root. It needs no arguments, no Ansible and no FortiOS access: the guest's
+name, the NIC names and the PCI addresses are read from the host it runs on.
+
+```bash
+bash fix-vfsa-mac.sh        # shows what is pinned and the exact changes "fix" would make; changes nothing
+bash fix-vfsa-mac.sh fix    # pins the libvirt definition and the live VFs (asks first; -y skips the question)
+```
+
+It gives each aggregate's second port the first port's MAC (port3 to port4,
+port5 to port6, port7 to port8, port9 to port10). The live change resets one VF
+at a time, about a one second blip on that port, ten seconds apart. No guest
+restart is needed. On an HA pair, do the standby's hypervisor first.
+
+Run for real on 2026-12-10 on the standby hypervisor of the dal12 lab pair
+(Ubuntu 24.04, libvirt 10.0.0, FortiOS 7.6.9): its four second ports were put
+back on their original MACs, definition and live, and `fix` repaired all four.
+It has not been run on any other build of host.
+
+The rest of this page describes the Ansible play and the older, larger script
+the play uses (`roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh`).
+
 ## Contents
 
 1. [What the fix is](#1-what-the-fix-is)
