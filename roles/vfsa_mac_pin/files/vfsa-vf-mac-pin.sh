@@ -14,11 +14,12 @@
 #   show         read-only: every interface of the guest, with the physical port
 #                and VF index of each VF. Use it to write a layout (PAIRS) for a
 #                host that is cabled differently.
-#   pin-runtime  live part: ip link set <pf> vf <n> mac <aggregate MAC>. Resets
-#                each VF (about 1 s blip on that member). Requires --agg-mac for
-#                every aggregate it pins, as FortiOS reports it for the node THIS
-#                host carries (`diagnose sys ha mac`, or `diagnose netlink
-#                interface list aggN` on that node).
+#   pin-runtime  live part: ip link set <pf> vf <n> mac <first member's MAC>. Resets
+#                each VF (about 1 s blip on that member). The MAC comes from the
+#                host: the layout is fixed, so the first member's MAC is the
+#                aggregate's. --agg-mac adds a cross-check against FortiOS
+#                (`diagnose sys ha mac` on the node THIS host carries): an
+#                aggregate whose given MAC disagrees is not touched.
 #
 # States (per aggregate):
 #   PINNED               definition and running VF both hold the aggregate MAC
@@ -66,8 +67,8 @@ usage() {
 Usage: $0 [check|pin-xml|pin-runtime|show] [-d DOMAIN] [--agg-mac aggN=MAC ...] [--only aggN ...] [--json] [--yes]
   -d DOMAIN          libvirt domain (default: the one domain on this host whose
                      definition holds a VF of the layout)
-  --agg-mac aggN=MAC aggregate MAC as FortiOS reports it on this host's node
-                     (required for pin-runtime; cross-checked in the other modes)
+  --agg-mac aggN=MAC optional cross-check: the aggregate's MAC as FortiOS reports it
+                     on this host's node. An aggregate whose MAC disagrees is left alone.
   --only aggN        limit pin-runtime to these aggregates (repeatable)
   --json             check only: print the report as JSON
   --yes              do not prompt before changing anything
@@ -382,15 +383,18 @@ if len(plus) != len(got) or len(minus) != len(plus) or not all(mac.match(l) for 
 
 pin-runtime)
   ((RUNNING)) || die "$DOMAIN is not running; pin-xml alone covers the next start"
-  todo=()
+  todo=() unchecked=()
   for agg in "${ROWS[@]}"; do
     [[ -n ${NEED_RT[$agg]:-} ]] || continue
     ((${#ONLY[@]} == 0)) || [[ -n ${ONLY[$agg]:-} ]] || continue
-    # Safety rule from the RCA: pin only to the MAC the aggregate is running on,
-    # as FortiOS reports it for this node. (A virtual MAC or a mismatch never gets
-    # here: those aggregates are VMAC-* or INCONSISTENT above, not NEED_RT.)
-    [[ -n ${AGG_MAC[$agg]:-} ]] || die "$agg needs --agg-mac $agg=<MAC of $agg on this host's node, from 'diagnose sys ha mac'>"
-    [[ ${AGG_MAC[$agg]} == "${TARGET[$agg]}" ]] || die "$agg: --agg-mac ${AGG_MAC[$agg]} != first-member MAC ${TARGET[$agg]}"
+    # The target is the first member's MAC (TARGET). A virtual MAC the host shows, a first member
+    # that is off its definition, or a given --agg-mac that disagrees never gets here: those
+    # aggregates are VMAC-* or INCONSISTENT above, not NEED_RT.
+    if [[ -n ${AGG_MAC[$agg]:-} ]]; then
+      [[ ${AGG_MAC[$agg]} == "${TARGET[$agg]}" ]] || die "$agg: --agg-mac ${AGG_MAC[$agg]} != first-member MAC ${TARGET[$agg]}"
+    else
+      unchecked+=("$agg")
+    fi
     todo+=("$agg")
   done
   ((${#todo[@]})) || { echo "runtime already pinned for the selected aggregates; nothing to do"; exit 0; }
@@ -398,6 +402,7 @@ pin-runtime)
     read -r pf n <<<"${LOC2[$agg]}"
     echo "will run: $IP link set $pf vf $n mac ${TARGET[$agg]}   # $agg, resets that VF (~1 s)"
   done
+  ((${#unchecked[@]} == 0)) || echo "from the host alone, no --agg-mac cross-check: ${unchecked[*]}"
   confirm "Apply, one VF at a time, ${SETTLE}s apart?"
   first=1
   for agg in "${todo[@]}"; do
