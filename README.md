@@ -13,6 +13,136 @@ read.
 Background, proof and caveats are in the root cause analysis:
 <https://docs.slashvar.io/network-security/fortigate/vfsa-aggregate-mac-desync-rca/>
 
+## The short way: one script, by hand
+
+`fix-vfsa-mac.sh` is the whole fix in one file. It needs no arguments, no Ansible
+and no FortiOS login. The guest's name, the NIC names and the PCI addresses are
+read from the hypervisor it runs on.
+
+It gives the second port of each aggregate the first port's MAC (port3 to port4,
+port5 to port6, port7 to port8, port9 to port10) in two places:
+
+- the libvirt definition, so the fix lasts across guest starts and host reboots;
+- the live VF, so the running guest is fixed now.
+
+Nothing changes on the FortiGate, and the guest is not restarted.
+
+### Walkthrough
+
+**1. Copy the script to the hypervisor** and log in there as root.
+
+```bash
+scp fix-vfsa-mac.sh root@<hypervisor>:/root/
+ssh root@<hypervisor>
+```
+
+**2. Look. This changes nothing.**
+
+```bash
+bash fix-vfsa-mac.sh
+```
+
+```text
+Guest vFTGTvM1 is running. Each pair: the first port's MAC, then the second port's.
+  port3 + port4   (eth0 vf 0 + eth2 vf 0)
+      definition  52:54:00:3a:43:f3  52:54:00:ea:e7:9a   NOT PINNED
+      live        52:54:00:3a:43:f3  52:54:00:ea:e7:9a   NOT PINNED
+  ...
+
+Not pinned. The fix is:
+  definition of vFTGTvM1: port4 MAC 52:54:00:ea:e7:9a -> 52:54:00:3a:43:f3   (the MAC of port3)
+  ip link set eth2 vf 0 mac 52:54:00:3a:43:f3   # port4: resets the VF, about a 1 s blip on that port
+  ...
+To do it:  bash fix-vfsa-mac.sh fix
+```
+
+A pair is pinned when both MACs on a line are the same. `definition` is what the
+guest gets at its next start, `live` is what the host holds now. The lines under
+"The fix is" are exactly what step 4 will do, and nothing else.
+
+**3. On an HA pair, start with the hypervisor of the standby node.** To tell which
+one you are on, take port3's MAC from step 2 and run this on the FortiGate:
+
+```text
+diagnose sys ha mac
+```
+
+It lists every port's MAC under `serial#=... Primary` and `serial#=... Secondary`,
+written with dots (`52.54.00.3a.43.f3`). The hypervisor whose port3 MAC is under
+`Secondary` carries the standby.
+
+**4. Fix.**
+
+```bash
+bash fix-vfsa-mac.sh fix
+```
+
+It shows the same list, asks `Go ahead? [y/N]`, then:
+
+```text
+Definition pinned. Old one kept in /root/vFTGTvM1.xml.before-20261210T053721Z   (undo: virsh define /root/vFTGTvM1.xml.before-20261210T053721Z)
+Live: port4 (eth2 vf 0) is now on 52:54:00:3a:43:f3
+Live: port6 (eth3 vf 0) is now on 52:54:00:8a:52:4a
+Live: port8 (eth2 vf 1) is now on 52:54:00:42:ef:84
+Live: port10 (eth3 vf 1) is now on 52:54:00:e2:e4:a7
+```
+
+and prints the pairs again, now all `pinned`. The live changes are made one port
+at a time, ten seconds apart, so it takes about half a minute. Each one resets
+that VF: about a one second blip on that port while the aggregate's other port
+keeps carrying traffic.
+
+**5. Check from the FortiGate**, on the node that hypervisor carries, for the second
+port of each pair (port4, port6, port8, port10):
+
+```text
+diagnose hardware deviceinfo nic port4 | grep -i hwaddr
+```
+
+`HWaddr` and `Permanent Hwaddr` must show the same MAC. That is the durable state.
+The standby node has its own CLI; from the primary, `execute ha manage` reaches it.
+
+**6. Repeat steps 1, 2, 4 and 5 on the other hypervisor.**
+
+### Good to know
+
+- **Running it again is safe.** Once everything is pinned it says
+  `Everything is pinned. Nothing to do.` and changes nothing.
+- **Reboots do not undo it.** A FortiOS upgrade or reboot leaves the live VFs as
+  they are. A host reboot, or a guest shutdown and start, applies the definition.
+- **It pins every pair**, including port9 and port10 on a FortiGate where agg3 is
+  not configured, so that agg3 is already covered when it is enabled. Do not run
+  it if two ports of a pair are used as two separate interfaces: they would end
+  up with the same MAC.
+- **Undo.** The definition: the `virsh define <file>` line that step 4 printed.
+  A live VF: `ip link set <nic> vf <n> mac <old MAC>`, with the old MAC from the
+  step 2 output.
+
+### If it stops
+
+Every stop is before any change unless the message says otherwise.
+
+| Message | Meaning | What to do |
+|---|---|---|
+| `run this as root on the hypervisor` | not root | `sudo -i`, then run it again |
+| `no guest on this host has SR-IOV VF NICs in its definition` | this is not a vFSA hypervisor, or the VFs are attached another way | check `virsh list --all` |
+| `more than one guest here has VF NICs: A B. Name one` | two guests qualify | `bash fix-vfsa-mac.sh fix A` |
+| `... are not two NICs of one bond, so they are not an aggregate's pair` | this host is not wired like IBM's layout | do not force it; look at the definition by hand |
+| `NOT PINNED, left alone: portN is not on its definition MAC` | the aggregate runs on another MAC than its definition gave it (an FGCP virtual MAC, or a definition edited since the guest started) | the other pairs are still fixed; this one needs a look by hand |
+| `libvirt's copy of the definition is not the old one plus the MAC changes` | libvirt altered something else | the old definition was put back; nothing was left changed |
+| `did not take ... Stopped` | the host refused a live MAC | the definition is pinned, the remaining live VFs are not; run it again to see the state |
+
+### What it has run on
+
+Run for real on 2026-12-10 on the standby hypervisor of the dal12 lab pair
+(Ubuntu 24.04, libvirt 10.0.0, FortiOS 7.6.9): its four second ports were put
+back on their original MACs, definition and live, and `fix` repaired all four.
+The outputs above are from that run. It has not been run on any other build of
+host, nor on a FortiGate without agg3.
+
+The rest of this page describes the Ansible play and the older, larger script
+the play uses (`roles/vfsa_mac_pin/files/vfsa-vf-mac-pin.sh`).
+
 ## Contents
 
 1. [What the fix is](#1-what-the-fix-is)
